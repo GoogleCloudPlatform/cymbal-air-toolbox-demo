@@ -129,9 +129,9 @@ First, clone this repository and download the MCP Toolbox binary.
       steps](https://mcp-toolbox.dev/documentation/introduction/#install-toolbox)
       to download the binary. This involves running the following commands:
       ```bash
-      # See the releases page for the latest version
-      export VERSION=0.8.0
-      curl -O https://storage.googleapis.com/genai-toolbox/v$VERSION/linux/amd64/toolbox
+      # v0.32.0 is the oldest version that can load this repository's tools.yaml
+      export VERSION=0.32.0
+      curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v$VERSION/linux/amd64/toolbox
       chmod +x toolbox
       ```
 
@@ -165,8 +165,11 @@ locally](https://mcp-toolbox.dev/documentation/introduction/#run-toolbox).**
 
 The basic command will be:
 ```bash
-./toolbox --tools-file "tools.yaml"
+./toolbox --tools-file "tools.yaml" --enable-api
 ```
+
+The `--enable-api` flag turns on the Toolbox `/api` endpoint, which the app's
+Toolbox client uses to load and invoke tools.
 
 #### **Option B:** Deploy Toolbox to Cloud Run
 
@@ -175,7 +178,10 @@ service on Google Cloud Run. This provides a stable, shareable endpoint for your
 application.
 
 **For instructions, follow the [guide to deploying the Toolbox on Cloud
-Run](https://mcp-toolbox.dev/documentation/deploy-to/cloud-run/)**.
+Run](https://mcp-toolbox.dev/documentation/deploy-to/cloud-run/)**. Add
+`--enable-api` to the Toolbox arguments when you deploy, and grant the service
+account that runs Toolbox the Vertex AI User role (`roles/aiplatform.user`),
+which it needs to embed search queries.
 
 ### Running the Agentic Application
 

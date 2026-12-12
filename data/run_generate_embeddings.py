@@ -15,15 +15,47 @@
 import asyncio
 import csv
 
-from langchain_google_vertexai import VertexAIEmbeddings
+from google import genai
+from google.genai import types
 
 from models import Amenity, Policy
 
-EMBEDDING_MODEL_NAME = "gemini-embedding-001"
+# Must match the model of the `embeddingModels` entry in tools.yaml, which
+# Toolbox uses to embed the search queries.
+EMBEDDING_MODEL_NAME = "gemini-embedding-2"
+
+
+def create_client() -> genai.Client:
+    """Creates the client used to embed the datasets.
+
+    Uses the Gemini API with the key in GOOGLE_API_KEY or GEMINI_API_KEY. To
+    use Vertex AI instead, set GOOGLE_GENAI_USE_VERTEXAI=true together with
+    GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION.
+    """
+    # Retry rate limit and server errors instead of failing the whole run.
+    retry_options = types.HttpRetryOptions(attempts=5)
+    return genai.Client(http_options=types.HttpOptions(retry_options=retry_options))
+
+
+def embed_documents(client: genai.Client, texts: list[str]) -> list[list[float]]:
+    """Embeds each text with `EMBEDDING_MODEL_NAME`.
+
+    The text is embedded as is, without a task prefix, because that is how
+    Toolbox embeds the search queries it compares these embeddings against.
+    """
+    embeddings: list[list[float]] = []
+    for text in texts:
+        response = client.models.embed_content(
+            model=EMBEDDING_MODEL_NAME, contents=text
+        )
+        if not response.embeddings or response.embeddings[0].values is None:
+            raise ValueError(f"No embedding returned for text: {text[:50]!r}")
+        embeddings.append(response.embeddings[0].values)
+    return embeddings
 
 
 async def main() -> None:
-    embed_service = VertexAIEmbeddings(model_name=EMBEDDING_MODEL_NAME)
+    client = create_client()
 
     amenities: list[Amenity] = []
     with open("data/amenity_dataset.csv", "r") as f:
@@ -31,7 +63,7 @@ async def main() -> None:
         for line in reader:
             amenity = Amenity.model_validate(line)
             if amenity.content:
-                amenity.embedding = embed_service.embed_documents([amenity.content])[0]
+                amenity.embedding = embed_documents(client, [amenity.content])[0]
                 amenities.append(amenity)
 
     policies: list[Policy] = []
@@ -40,7 +72,7 @@ async def main() -> None:
         for line in reader:
             policy = Policy.model_validate(line)
             if policy.content:
-                policy.embedding = embed_service.embed_documents([policy.content])[0]
+                policy.embedding = embed_documents(client, [policy.content])[0]
                 policies.append(policy)
 
     print("Completed embedding generation.")
