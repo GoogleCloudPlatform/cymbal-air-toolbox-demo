@@ -14,6 +14,7 @@
 
 
 import asyncio
+import logging
 import os
 import secrets
 
@@ -23,6 +24,9 @@ from app import init_app
 
 
 async def main():
+    # Log warnings and errors (e.g. failed agent runs) with their time, level
+    # and logger name.
+    logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     PORT = int(os.getenv("PORT", default=8081))
     HOST = os.getenv("HOST", default="0.0.0.0")
     CLIENT_ID = os.getenv("CLIENT_ID")

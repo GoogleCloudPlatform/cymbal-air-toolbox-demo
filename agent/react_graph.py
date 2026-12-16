@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import logging
 import uuid
 from typing import Annotated, Literal, Sequence, TypedDict
 
@@ -35,6 +36,18 @@ from .tools import (
     get_auth_tools,
     get_confirmation_needing_tools,
 )
+
+logger = logging.getLogger(__name__)
+
+# Name of the node that calls the model. A run whose last message is an
+# AIMessage without tool calls ends after this node.
+AGENT_NODE = "agent"
+
+# Shown to the user, and recorded in the graph state, when a request fails.
+# static/index.js shows the same texts when a request returns an HTTP error.
+CHAT_ERROR_MESSAGE = "Sorry, we couldn't answer your question 😢"
+BOOKING_ERROR_MESSAGE = "Sorry, flight booking failed. 😢"
+GENERIC_ERROR_MESSAGE = "Sorry, something went wrong. 😢"
 
 
 class UserState(TypedDict):
@@ -267,9 +280,16 @@ async def create_graph(
         if hasattr(last_message, "tool_calls") and len(last_message.tool_calls) > 0:
             tool_call = last_message.tool_calls[0]
             tool_args = tool_call.get("args")
-            __insert_ticket = __get_tool_to_run(insert_ticket, config)
-            output = await __insert_ticket.ainvoke(tool_args)
             human_message = HumanMessage(content="Looks good to me. Book it!")
+            try:
+                __insert_ticket = __get_tool_to_run(insert_ticket, config)
+                output = await __insert_ticket.ainvoke(tool_args)
+            except Exception:
+                # Handle the error here, like tool_node does, so the run still
+                # ends normally instead of staying interrupted mid-booking.
+                logger.exception("Error inserting ticket")
+                ai_message = AIMessage(content=BOOKING_ERROR_MESSAGE)
+                return {"messages": [human_message, ai_message]}
             ai_message = AIMessage(
                 content=(
                     "Your flight has been successfully booked."
@@ -280,7 +300,6 @@ async def create_graph(
             return {"messages": [human_message, ai_message]}
 
     # Define constant node strings
-    AGENT_NODE = "agent"
     TOOL_NODE = "tools"
     BOOKING_VALIDATION_NODE = "booking_validation"
     INSERT_TICKET_NODE = "insert_ticket"

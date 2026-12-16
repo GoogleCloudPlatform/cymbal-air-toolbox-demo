@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import logging
 import os
 import uuid
 from datetime import datetime
@@ -25,11 +26,21 @@ from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.memory import MemorySaver
 from pytz import timezone
 
-from .react_graph import create_graph
+from .react_graph import (
+    AGENT_NODE,
+    BOOKING_ERROR_MESSAGE,
+    CHAT_ERROR_MESSAGE,
+    GENERIC_ERROR_MESSAGE,
+    create_graph,
+)
 from .tools import initialize_tools
 
 DEBUG = bool(os.getenv("DEBUG", default=False))
 set_verbose(DEBUG)
+logger = logging.getLogger(__name__)
+
+# Recorded for the tool calls a failed run left without a response.
+FAILED_TOOL_RESULT = "Not executed: the request failed with an error."
 BASE_HISTORY = {
     "type": "ai",
     "data": {"content": "Welcome to Cymbal Air!  How may I assist you?"},
@@ -52,7 +63,9 @@ class Agent:
         return uuid in self._user_sessions
 
     async def user_session_insert_ticket(self, uuid: str) -> Any:
-        return await self.user_session_invoke(uuid, None)
+        return await self.user_session_invoke(
+            uuid, None, error_message=BOOKING_ERROR_MESSAGE
+        )
 
     async def user_session_decline_ticket(self, uuid: str) -> dict[str, Any]:
         config = self.get_config(uuid)
@@ -67,7 +80,9 @@ class Agent:
             content="I changed my mind. Decline ticket booking."
         )
         self._langgraph_app.update_state(config, {"messages": [human_message]})
-        return await self.user_session_invoke(uuid, None)
+        return await self.user_session_invoke(
+            uuid, None, error_message=GENERIC_ERROR_MESSAGE
+        )
 
     async def user_session_create(self, session: dict[str, Any]):
         """Create and load an agent executor with tools and LLM."""
@@ -101,21 +116,43 @@ class Agent:
         self._user_sessions[session_id] = ""
 
     async def user_session_invoke(
-        self, uuid: str, user_prompt: Optional[str]
+        self,
+        uuid: str,
+        user_prompt: Optional[str],
+        error_message: str = CHAT_ERROR_MESSAGE,
     ) -> dict[str, Any]:
+        """
+        Runs the graph with the user's prompt, or resumes it if there is none.
+        If the run fails, `error_message` is returned (without a "state") and
+        recorded in the graph state, so the conversation stays consistent with
+        the chat history.
+        """
         config = self.get_config(uuid)
-        cur_message_index = (
-            len(self._langgraph_app.get_state(config).values["messages"]) - 1
-        )
+        message_count = len(self._langgraph_app.get_state(config).values["messages"])
+        cur_message_index = message_count - 1
         if user_prompt:
             user_query = [HumanMessage(content=user_prompt)]
             app_input = {"messages": user_query}
         else:
             app_input = None
-        final_state = await self._langgraph_app.ainvoke(
-            app_input,
-            config=config,
-        )
+        try:
+            final_state = await self._langgraph_app.ainvoke(
+                app_input,
+                config=config,
+            )
+        except Exception:
+            logger.exception("Error invoking LangGraph")
+            # Report the tools that ran before the failure.
+            trace = []
+            try:
+                messages = self._langgraph_app.get_state(config).values["messages"]
+                trace = self.retrieve_trace(messages[message_count:])
+                self._record_error(config, user_prompt, message_count, error_message)
+            except Exception:
+                # Still answer the user; the original error is logged above.
+                logger.exception("Error recording the error in the graph state")
+            return {"output": error_message, "trace": trace}
+
         messages = final_state["messages"]
         # Retrieve tracing information
         trace = self.retrieve_trace(messages[cur_message_index:])
@@ -137,6 +174,55 @@ class Agent:
             return response
         response["state"] = final_state
         return response
+
+    def _record_error(
+        self,
+        config: dict[str, Any],
+        user_prompt: Optional[str],
+        message_count: int,
+        error_message: str,
+    ):
+        """
+        Records a failed run in the graph state and ends it, so the next message
+        starts a new run from a valid history.
+
+        A run can fail after some of its steps were already checkpointed (e.g.
+        the user's message, or a tool call and its result), so only what is
+        missing is added.
+        """
+        messages = self._langgraph_app.get_state(config).values["messages"]
+        new_messages = messages[message_count:]
+        messages_to_add: list[BaseMessage] = []
+
+        # Respond to the pending tool calls of this run's last AI message.
+        last_ai = next(
+            (m for m in reversed(new_messages) if isinstance(m, AIMessage)), None
+        )
+        if last_ai is not None:
+            answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
+            messages_to_add += [
+                ToolMessage(
+                    name=call["name"],
+                    content=FAILED_TOOL_RESULT,
+                    tool_call_id=call["id"],
+                )
+                for call in last_ai.tool_calls
+                if call["id"] not in answered
+            ]
+
+        # Add the user's message, unless it was already checkpointed.
+        if user_prompt and not any(
+            isinstance(m, HumanMessage) and m.content == user_prompt
+            for m in new_messages
+        ):
+            messages_to_add.append(HumanMessage(content=user_prompt))
+
+        messages_to_add.append(AIMessage(content=error_message))
+        # Write as the agent node: its last message has no tool calls, so the
+        # run ends instead of staying interrupted (e.g. mid-booking).
+        self._langgraph_app.update_state(
+            config, {"messages": messages_to_add}, as_node=AGENT_NODE
+        )
 
     def retrieve_trace(self, messages: Sequence[BaseMessage]):
         trace = []
