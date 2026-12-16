@@ -36,6 +36,36 @@ from .tools import (
     parse_rows,
 )
 
+# Returned to the model, and shown to the user, when booking validation finds
+# no flight matching the model's insert_ticket arguments. The most common cause
+# is an airline name (e.g. "Southwest") instead of its code (e.g. "WN").
+FLIGHT_NOT_FOUND_TOOL_RESULT = (
+    "No flight matches these details. `airline` must be the 2-letter airline "
+    "code (e.g. WN), not the airline name."
+)
+FLIGHT_NOT_FOUND_MESSAGE = (
+    "I couldn't find flight {airline} {flight_number} from {departure_airport} "
+    "departing {departure_time}. Please check the flight details."
+)
+# Added to FLIGHT_NOT_FOUND_MESSAGE when the airline isn't a 2-letter code.
+AIRLINE_CODE_HINT = (
+    " Note that the airline must be its 2-letter code, for example WN for "
+    "Southwest Airlines."
+)
+
+
+def flight_not_found_message(args: dict) -> str:
+    airline = str(args.get("airline", ""))
+    message = FLIGHT_NOT_FOUND_MESSAGE.format(
+        airline=airline,
+        flight_number=args.get("flight_number", ""),
+        departure_airport=args.get("departure_airport", ""),
+        departure_time=args.get("departure_time", ""),
+    )
+    if not (len(airline) == 2 and airline.isalnum()):
+        message += AIRLINE_CODE_HINT
+    return message
+
 
 class UserState(TypedDict):
     """
@@ -227,8 +257,19 @@ async def create_graph(
         if hasattr(last_message, "tool_calls") and len(last_message.tool_calls) > 0:
             tool_call = last_message.tool_calls[0]
             # Run ticket validation and return the correct ticket information
-            flight_info = await validate_ticket.ainvoke(tool_call.get("args"))
-            flight_info = parse_rows(flight_info)[0]
+            args = tool_call.get("args") or {}
+            flights = parse_rows(await validate_ticket.ainvoke(args))
+            if not flights:
+                # Respond to the tool call and tell the user, instead of
+                # failing on the missing row.
+                tool_message = ToolMessage(
+                    name=tool_call.get("name"),
+                    content=FLIGHT_NOT_FOUND_TOOL_RESULT,
+                    tool_call_id=tool_call.get("id"),
+                )
+                ai_message = AIMessage(content=flight_not_found_message(args))
+                return {"messages": [tool_message, ai_message]}
+            flight_info = flights[0]
 
             new_message = AIMessage(
                 content="Please confirm if you would like to book the ticket.",
@@ -243,7 +284,9 @@ async def create_graph(
             )
             return {"messages": [new_message]}
 
-    def booking_should_continue(state: UserState) -> Literal["continue", "agent"]:
+    def booking_should_continue(
+        state: UserState,
+    ) -> Literal["continue", "agent", "end"]:
         """
         Function to determine which node is called after human response on ticket booking.
         """
@@ -253,7 +296,10 @@ async def create_graph(
         # "insert_ticket" node to proceed with booking.
         if hasattr(last_message, "tool_calls") and len(last_message.tool_calls) > 0:
             return "continue"
-        # Otherwise, send response back to agent
+        # If validation found no flight, the user has already been told.
+        if isinstance(last_message, AIMessage):
+            return "end"
+        # Otherwise (the user declined), send response back to agent
         return "agent"
 
     async def insert_ticket_node(state: UserState, config: RunnableConfig):
@@ -311,7 +357,7 @@ async def create_graph(
     llm_graph.add_conditional_edges(
         BOOKING_VALIDATION_NODE,
         booking_should_continue,
-        {"continue": INSERT_TICKET_NODE, "agent": AGENT_NODE},
+        {"continue": INSERT_TICKET_NODE, "agent": AGENT_NODE, "end": END},
     )
     llm_graph.add_edge(INSERT_TICKET_NODE, END)
     llm_graph.add_edge(REQUEST_LOGIN_NODE, END)
