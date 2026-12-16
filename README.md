@@ -105,7 +105,7 @@ Using the Toolbox as an intermediary offers several advantages:
    agent's ability to leverage it successfully.
 
 Head over to the official [MCP Toolbox
-docs](https://googleapis.github.io/genai-toolbox/getting-started/introduction/)
+docs](https://mcp-toolbox.dev/documentation/introduction/)
 for more details.
 
 ## Deployment
@@ -126,12 +126,12 @@ First, clone this repository and download the MCP Toolbox binary.
 2.  **Download MCP Toolbox binary:**
 
       Follow [these
-      steps](https://googleapis.github.io/genai-toolbox/getting-started/introduction/#installing-the-server)
+      steps](https://mcp-toolbox.dev/documentation/introduction/#install-toolbox)
       to download the binary. This involves running the following commands:
       ```bash
-      # See the releases page for the latest version
-      export VERSION=0.8.0
-      curl -O https://storage.googleapis.com/genai-toolbox/v$VERSION/linux/amd64/toolbox
+      # v0.32.0 is the oldest version that can load this repository's tools.yaml
+      export VERSION=0.32.0
+      curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v$VERSION/linux/amd64/toolbox
       chmod +x toolbox
       ```
 
@@ -161,12 +161,15 @@ For local development and testing, you can run the Toolbox server directly from
 your terminal. This is the quickest way to get started.
 
 **For instructions, follow the [guide to running the Toolbox
-locally](https://googleapis.github.io/genai-toolbox/getting-started/introduction/#getting-started).**
+locally](https://mcp-toolbox.dev/documentation/introduction/#run-toolbox).**
 
 The basic command will be:
 ```bash
-./toolbox --tools-file "tools.yaml"
+./toolbox --tools-file "tools.yaml" --enable-api
 ```
+
+The `--enable-api` flag turns on the Toolbox `/api` endpoint, which the app's
+Toolbox client uses to load and invoke tools.
 
 #### **Option B:** Deploy Toolbox to Cloud Run
 
@@ -175,7 +178,10 @@ service on Google Cloud Run. This provides a stable, shareable endpoint for your
 application.
 
 **For instructions, follow the [guide to deploying the Toolbox on Cloud
-Run](https://googleapis.github.io/genai-toolbox/how-to/deploy_toolbox/)**.
+Run](https://mcp-toolbox.dev/documentation/deploy-to/cloud-run/)**. Add
+`--enable-api` to the Toolbox arguments when you deploy, and grant the service
+account that runs Toolbox the Vertex AI User role (`roles/aiplatform.user`),
+which it needs to embed search queries.
 
 ### Running the Agentic Application
 
@@ -194,5 +200,5 @@ the MCP Toolbox configuration file.
 Please refer to the [MCP Toolbox documentation][configure] for more information on creating
 and configuring tools.
 
-[toolbox]: (https://googleapis.github.io/genai-toolbox/getting-started/introduction/#getting-started)
-[configure]: (https://googleapis.github.io/genai-toolbox/getting-started/configure/)
+[toolbox]: (https://mcp-toolbox.dev/documentation/getting-started/)
+[configure]: (https://mcp-toolbox.dev/documentation/configuration/)

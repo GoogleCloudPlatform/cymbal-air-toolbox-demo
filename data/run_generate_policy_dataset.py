@@ -15,13 +15,12 @@
 import time
 
 import pandas as pd
-from langchain_google_vertexai import VertexAIEmbeddings
 from langchain_text_splitters import (
     MarkdownHeaderTextSplitter,
     RecursiveCharacterTextSplitter,
 )
 
-from .run_generate_embeddings import EMBEDDING_MODEL_NAME
+from .run_generate_embeddings import create_client, embed_documents
 
 
 def main() -> None:
@@ -53,7 +52,7 @@ def text_split(data):
 
 
 def vectorize(chunked):
-    embed_service = VertexAIEmbeddings(model_name=EMBEDDING_MODEL_NAME)
+    client = create_client()
 
     def retry_with_backoff(func, *args, retry_delay=5, backoff_factor=2, **kwargs):
         max_attempts = 3
@@ -71,7 +70,7 @@ def vectorize(chunked):
     batch_size = 1
     for i in range(0, len(chunked), batch_size):
         request = [x["content"] for x in chunked[i : i + batch_size]]
-        response = retry_with_backoff(embed_service.embed_documents, request)
+        response = retry_with_backoff(embed_documents, client, request)
         # Store the retrieved vector embeddings for each chunk back.
         for x, e in zip(chunked[i : i + batch_size], response):
             x["embedding"] = e

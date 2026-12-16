@@ -116,41 +116,42 @@ export POSTGRES_PASSWORD="<PASSWORD>"
 
 With the environment variables set, run the MCP Toolbox with the `--prebuilt`
 flag corresponding to your chosen database. This will start a temporary server
-to allow for data initialization.
+to allow for data initialization. The `--enable-api` flag turns on the Toolbox
+`/api` endpoint, which the initialization script uses.
 
 * **For AlloyDB for Postgres:**
   ```bash
-  ./toolbox --prebuilt alloydb-postgres
+  ./toolbox --prebuilt alloydb-postgres --enable-api
   ```
 
 * **For CloudSQL for Posgres:**
   ```bash
-  ./toolbox --prebuilt cloud-sql-postgres
+  ./toolbox --prebuilt cloud-sql-postgres --enable-api
   ```
 
 * **For Cloud SQL for MySQL:**
   ```bash
-  ./toolbox --prebuilt cloud-sql-mysql
+  ./toolbox --prebuilt cloud-sql-mysql --enable-api
   ```
 
 * **For Cloud SQL for SQL Server:**
   ```bash
-  ./toolbox --prebuilt cloud-sql-mssql
+  ./toolbox --prebuilt cloud-sql-mssql --enable-api
   ```
 
 * **For BigQuery:**
   ```bash
-  ./toolbox --prebuilt bigquery
+  ./toolbox --prebuilt bigquery --enable-api
   ```
 
 * **For Spanner:**
   ```bash
-  ./toolbox --prebuilt spanner
+  ./toolbox --prebuilt spanner --enable-api
   ```
 
 * **For PostgreSQL:**
   ```bash
-  ./toolbox --prebuilt postgres
+  ./toolbox --prebuilt postgres --enable-api
   ```
 
 ### 4. Install the Dependencies
@@ -169,7 +170,7 @@ initialization script. This will populate your database with the Cymbal Air
 data.
 
 ```bash
-python data/run_database_init.py
+python -m data.run_database_init
 ```
 
 > [!TIP]
@@ -180,7 +181,7 @@ python data/run_database_init.py
 
 Once the database is initialized, stop the temporary Toolbox server (with
 `Cmd+C` or `Ctrl+C`). Now, create a `tools.yaml` file to define the data
-sources, authentication, and tools for the agentic app.
+sources, authentication, embedding model, and tools for the agentic app.
 
 Your `tools.yaml` file must contain the following sections:
 
@@ -188,14 +189,47 @@ Your `tools.yaml` file must contain the following sections:
 
     Configure this section with a data source named `my-pg-instance` according to
     the **[official guide on configuring data
-    sources](https://googleapis.github.io/genai-toolbox/resources/sources/)**.
+    sources](https://mcp-toolbox.dev/documentation/configuration/#sources)**.
 
 * **[Optional] An `authServices` section**
 
     Only required if you want to enable ticket-related features like booking or
     viewing a user's ticket history. To set it up, add a service named
     `my_google_service` by following the **[`authServices` configuration
-    guide](https://googleapis.github.io/genai-toolbox/resources/authservices/)**.
+    guide](https://mcp-toolbox.dev/documentation/configuration/authentication/)**.
+
+* **An `embeddingModels` section**
+
+    Required by the `search_amenities` and `search_policies` tools, which use it
+    to embed the search query before it is sent to the database. Add a model
+    named `gemini_embedding` that uses the same model as the embeddings stored
+    in the database (`EMBEDDING_MODEL_NAME` in
+    [`data/run_generate_embeddings.py`](../data/run_generate_embeddings.py)):
+
+    ```yaml
+    embeddingModels:
+      gemini_embedding:
+        kind: gemini
+        model: gemini-embedding-2
+        project: <PROJECT_ID>
+        location: global
+    ```
+
+    With `project` and `location` set, Toolbox calls the model through Vertex
+    AI with Application Default Credentials, so the account that runs Toolbox
+    needs the Vertex AI User role (`roles/aiplatform.user`). To use a Gemini API
+    key instead, replace those two fields with `apiKey` and make sure
+    `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` are not both set where
+    Toolbox runs, otherwise Vertex AI is still used. Do not set `dimension`:
+    the database stores the model's default 3072-dimension embeddings. See the
+    **[Gemini embedding model
+    guide](https://mcp-toolbox.dev/documentation/configuration/embedding-models/gemini/)**
+    for details.
+
+    Embeddings from different models are not comparable. If your database was
+    initialized with embeddings from another model, the search tools return no
+    results until you initialize it again (step 5), which recreates all
+    tables, including `tickets`.
 
 * **The `tools` and `toolsets` sections**
 
@@ -212,7 +246,7 @@ Your `tools.yaml` file must contain the following sections:
 Finally, restart the Toolbox with your new `tools.yaml` config:
 
 ```bash
-./toolbox --tools-file=PATH/TO/YOUR/tools.yaml
+./toolbox --tools-file=PATH/TO/YOUR/tools.yaml --enable-api
 ```
 
 With these steps, your database is now set up and ready to be used with Cymbal
