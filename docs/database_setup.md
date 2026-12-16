@@ -116,42 +116,41 @@ export POSTGRES_PASSWORD="<PASSWORD>"
 
 With the environment variables set, run the MCP Toolbox with the `--prebuilt`
 flag corresponding to your chosen database. This will start a temporary server
-to allow for data initialization. The `--enable-api` flag turns on the Toolbox
-`/api` endpoint, which the initialization script uses.
+to allow for data initialization.
 
 * **For AlloyDB for Postgres:**
   ```bash
-  ./toolbox --prebuilt alloydb-postgres --enable-api
+  ./toolbox --prebuilt alloydb-postgres
   ```
 
 * **For CloudSQL for Posgres:**
   ```bash
-  ./toolbox --prebuilt cloud-sql-postgres --enable-api
+  ./toolbox --prebuilt cloud-sql-postgres
   ```
 
 * **For Cloud SQL for MySQL:**
   ```bash
-  ./toolbox --prebuilt cloud-sql-mysql --enable-api
+  ./toolbox --prebuilt cloud-sql-mysql
   ```
 
 * **For Cloud SQL for SQL Server:**
   ```bash
-  ./toolbox --prebuilt cloud-sql-mssql --enable-api
+  ./toolbox --prebuilt cloud-sql-mssql
   ```
 
 * **For BigQuery:**
   ```bash
-  ./toolbox --prebuilt bigquery --enable-api
+  ./toolbox --prebuilt bigquery
   ```
 
 * **For Spanner:**
   ```bash
-  ./toolbox --prebuilt spanner --enable-api
+  ./toolbox --prebuilt spanner
   ```
 
 * **For PostgreSQL:**
   ```bash
-  ./toolbox --prebuilt postgres --enable-api
+  ./toolbox --prebuilt postgres
   ```
 
 ### 4. Install the Dependencies
@@ -246,7 +245,7 @@ Your `tools.yaml` file must contain the following sections:
 Finally, restart the Toolbox with your new `tools.yaml` config:
 
 ```bash
-./toolbox --tools-file=PATH/TO/YOUR/tools.yaml --enable-api
+./toolbox --tools-file=PATH/TO/YOUR/tools.yaml
 ```
 
 With these steps, your database is now set up and ready to be used with Cymbal

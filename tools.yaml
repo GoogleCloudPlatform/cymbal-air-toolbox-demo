@@ -89,7 +89,7 @@ tools:
     parameters:
       - name: airline
         type: string
-        description: Airline unique 2 letter identifier
+        description: Airline 2-letter code, e.g. CY for Cymbal Air or WN for Southwest Airlines. Not the airline name.
       - name: flight_number
         type: string
         description: 1 to 4 digit number
@@ -147,7 +147,7 @@ tools:
     parameters:
       - name: airline
         type: string
-        description: Airline unique 2 letter identifier
+        description: Airline 2-letter code, e.g. CY for Cymbal Air or WN for Southwest Airlines. Not the airline name.
       - name: flight_number
         type: string
         description: 1 to 4 digit number
@@ -168,6 +168,8 @@ tools:
     source: my-pg-instance
     description: |
       Use this tool to book a flight ticket for the user.
+      Identify the airline by its 2-letter code. If the user only gives the airline name,
+      use the list_flights tool to find the flight and its code first.
     parameters:
       - name: user_id
         type: string
@@ -189,7 +191,7 @@ tools:
             field: email
       - name: airline
         type: string
-        description: Airline unique 2 letter identifier
+        description: Airline 2-letter code, e.g. CY for Cymbal Air or WN for Southwest Airlines. Not the airline name.
       - name: flight_number
         type: string
         description: 1 to 4 digit number
