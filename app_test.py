@@ -12,129 +12,60 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import unittest
-from unittest.mock import AsyncMock, MagicMock, patch
+"""HTTP tests that errors are kept in the chat history (#656).
 
+These use the real Agent and graph, with the test doubles in agent.testing_fakes.
+"""
+
+from types import SimpleNamespace
+from typing import Iterator
+
+import pytest
 from fastapi.testclient import TestClient
 
+from agent import react_graph
+from agent.testing_fakes import FakeModel, fake_graph, fake_tools
 from app import init_app
 
 
-class TestAppEndpointsErrorHandling(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self.app = init_app(client_id="test_client_id", middleware_secret="test_secret")
-        self.client = TestClient(self.app)
+@pytest.fixture
+def tools() -> SimpleNamespace:
+    return fake_tools()
 
-    @patch("agent.agent.initialize_tools", new_callable=AsyncMock)
-    @patch("agent.agent.create_graph", new_callable=AsyncMock)
-    async def test_chat_endpoint_error_handling(
-        self, mock_create_graph, mock_initialize_tools
-    ):
-        mock_agent = MagicMock()
-        mock_agent.user_session_exist.return_value = True
-        mock_agent.get_user_id_token.return_value = "dummy_token"
 
-        async def mock_user_session_create(session):
-            session["uuid"] = "test_uuid"
-            session["history"] = [{"type": "ai", "data": {"content": "Welcome"}}]
+@pytest.fixture
+def client(tools: SimpleNamespace) -> Iterator[TestClient]:
+    with fake_graph(FakeModel(), tools):
+        app = init_app(client_id="test_client_id", middleware_secret="test_secret")
+        with TestClient(app) as c:
+            c.get("/")
+            yield c
 
-        mock_agent.user_session_create = AsyncMock(side_effect=mock_user_session_create)
 
-        mock_agent.user_session_invoke = AsyncMock(
-            return_value={
-                "output": "Sorry, we couldn't answer your question 😢",
-                "trace": [],
-            }
-        )
+def test_chat_error_survives_page_reload(client):
+    response = client.post("/chat", json={"prompt": "boom"})
 
-        self.app.state.agent = mock_agent
+    assert response.status_code == 200
+    assert response.json()["type"] == "message"
+    assert react_graph.CHAT_ERROR_MESSAGE in response.json()["content"]
+    page = client.get("/").text
+    assert "boom" in page
+    assert react_graph.CHAT_ERROR_MESSAGE in page
 
-        response = self.client.get("/")
-        self.assertEqual(response.status_code, 200)
 
-        chat_response = self.client.post("/chat", json={"prompt": "test question"})
-        self.assertEqual(chat_response.status_code, 200)
+def test_booking_error_survives_page_reload(client, tools):
+    agent = client.app.state.agent
+    uuid = next(iter(agent._user_sessions))
+    agent.set_user_session_header(uuid, "id-token")  # signed in
+    tools.insert_ticket.error = RuntimeError("Toolbox unavailable")
+    assert client.post("/chat", json={"prompt": "book CY 888"}).json()["type"] == (
+        "confirmation"
+    )
 
-        data = chat_response.json()
-        self.assertEqual(data["type"], "message")
-        self.assertIn("Sorry, we couldn't answer your question", data["content"])
+    response = client.post("/book/flight")
 
-    @patch("agent.agent.initialize_tools", new_callable=AsyncMock)
-    @patch("agent.agent.create_graph", new_callable=AsyncMock)
-    async def test_booking_flight_confirm_error_handling(
-        self, mock_create_graph, mock_initialize_tools
-    ):
-        mock_agent = MagicMock()
-        mock_agent.user_session_exist.return_value = True
-        mock_agent.get_user_id_token.return_value = "dummy_token"
-
-        async def mock_user_session_create(session):
-            session["uuid"] = "test_uuid"
-            session["history"] = [{"type": "ai", "data": {"content": "Welcome"}}]
-
-        mock_agent.user_session_create = AsyncMock(side_effect=mock_user_session_create)
-
-        mock_agent.user_session_insert_ticket = AsyncMock(
-            return_value={"output": "Sorry, flight booking failed. 😢", "trace": []}
-        )
-
-        self.app.state.agent = mock_agent
-
-        self.client.get("/")
-
-        response = self.client.post("/book/flight")
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.text, "Sorry, flight booking failed. 😢")
-
-    @patch("agent.agent.initialize_tools", new_callable=AsyncMock)
-    @patch("agent.agent.create_graph", new_callable=AsyncMock)
-    async def test_booking_flight_decline_error_handling(
-        self, mock_create_graph, mock_initialize_tools
-    ):
-        mock_agent = MagicMock()
-        mock_agent.user_session_exist.return_value = True
-        mock_agent.get_user_id_token.return_value = "dummy_token"
-
-        async def mock_user_session_create(session):
-            session["uuid"] = "test_uuid"
-            session["history"] = [{"type": "ai", "data": {"content": "Welcome"}}]
-
-        mock_agent.user_session_create = AsyncMock(side_effect=mock_user_session_create)
-
-        mock_agent.user_session_decline_ticket = AsyncMock(
-            return_value={"output": "Sorry, something went wrong. 😢", "trace": []}
-        )
-
-        self.app.state.agent = mock_agent
-
-        self.client.get("/")
-
-        response = self.client.post("/book/flight/decline")
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.text, "Sorry, something went wrong. 😢")
-
-    def test_error_message_survives_page_reload(self):
-        # #656: the error used to disappear from the chat after a reload.
-        mock_agent = MagicMock()
-        mock_agent.user_session_exist.return_value = True
-        mock_agent.get_user_id_token.return_value = None
-
-        async def mock_user_session_create(session):
-            session["uuid"] = "test_uuid"
-            session["history"] = [{"type": "ai", "data": {"content": "Welcome"}}]
-
-        mock_agent.user_session_create = AsyncMock(side_effect=mock_user_session_create)
-        mock_agent.user_session_invoke = AsyncMock(
-            return_value={
-                "output": "Sorry, we couldn't answer your question 😢",
-                "trace": [],
-            }
-        )
-        self.app.state.agent = mock_agent
-        self.client.get("/")
-
-        self.client.post("/chat", json={"prompt": "test question"})
-        page = self.client.get("/").text
-
-        self.assertIn("test question", page)
-        self.assertIn("Sorry, we couldn't answer your question", page)
+    assert response.status_code == 200
+    assert response.text == react_graph.BOOKING_ERROR_MESSAGE
+    page = client.get("/").text
+    assert "Looks good to me. Book it!" in page
+    assert react_graph.BOOKING_ERROR_MESSAGE in page

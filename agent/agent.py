@@ -26,18 +26,20 @@ from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.memory import MemorySaver
 from pytz import timezone
 
-from .react_graph import AGENT_NODE, create_graph
+from .react_graph import (
+    AGENT_NODE,
+    BOOKING_ERROR_MESSAGE,
+    CHAT_ERROR_MESSAGE,
+    GENERIC_ERROR_MESSAGE,
+    create_graph,
+)
 from .tools import initialize_tools
 
 DEBUG = bool(os.getenv("DEBUG", default=False))
 set_verbose(DEBUG)
 logger = logging.getLogger(__name__)
 
-# Shown to the user, and recorded in the graph state, when a run fails.
-CHAT_ERROR_MESSAGE = "Sorry, we couldn't answer your question 😢"
-GENERIC_ERROR_MESSAGE = "Sorry, something went wrong. 😢"
-# Recorded for tool calls that were pending when a run failed, so that no tool
-# call is left without a response in the history.
+# Recorded for the tool calls a failed run left without a response.
 FAILED_TOOL_RESULT = "Not executed: the request failed with an error."
 BASE_HISTORY = {
     "type": "ai",
@@ -62,7 +64,7 @@ class Agent:
 
     async def user_session_insert_ticket(self, uuid: str) -> Any:
         return await self.user_session_invoke(
-            uuid, None, error_message=GENERIC_ERROR_MESSAGE
+            uuid, None, error_message=BOOKING_ERROR_MESSAGE
         )
 
     async def user_session_decline_ticket(self, uuid: str) -> dict[str, Any]:
@@ -121,8 +123,9 @@ class Agent:
     ) -> dict[str, Any]:
         """
         Runs the graph with the user's prompt, or resumes it if there is none.
-        If the run fails, `error_message` is returned and recorded in the graph
-        state, so the conversation stays consistent with the chat history.
+        If the run fails, `error_message` is returned (without a "state") and
+        recorded in the graph state, so the conversation stays consistent with
+        the chat history.
         """
         config = self.get_config(uuid)
         message_count = len(self._langgraph_app.get_state(config).values["messages"])
@@ -140,14 +143,15 @@ class Agent:
         except Exception:
             logger.exception("Error invoking LangGraph")
             # Report the tools that ran before the failure.
-            messages = self._langgraph_app.get_state(config).values["messages"]
-            trace = self.retrieve_trace(messages[message_count:])
-            self._record_error(config, user_prompt, message_count, error_message)
-            return {
-                "output": error_message,
-                "trace": trace,
-                "state": self._langgraph_app.get_state(config).values,
-            }
+            trace = []
+            try:
+                messages = self._langgraph_app.get_state(config).values["messages"]
+                trace = self.retrieve_trace(messages[message_count:])
+                self._record_error(config, user_prompt, message_count, error_message)
+            except Exception:
+                # Still answer the user; the original error is logged above.
+                logger.exception("Error recording the error in the graph state")
+            return {"output": error_message, "trace": trace}
 
         messages = final_state["messages"]
         # Retrieve tracing information

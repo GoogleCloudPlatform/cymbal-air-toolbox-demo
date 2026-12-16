@@ -14,12 +14,10 @@
 
 """Tests for recording errors in the graph state (#656).
 
-These run the real LangGraph graph, with a scripted model and fake Toolbox
-tools that can be made to fail, so no Vertex AI or Toolbox server is needed.
+These run the real LangGraph graph with the test doubles in testing_fakes.
 """
 
 import asyncio
-import json
 import logging
 from types import SimpleNamespace
 from typing import Any, Iterator
@@ -27,74 +25,10 @@ from unittest.mock import patch
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain_core.runnables import RunnableLambda
 
 from agent import agent as agent_module
 from agent import react_graph
-
-FLIGHT = {
-    "airline": "CY",
-    "flight_number": "888",
-    "departure_airport": "SFO",
-    "arrival_airport": "JFK",
-    "departure_time": "2025-01-01 08:00:00",
-    "arrival_time": "2025-01-01 16:30:00",
-}
-
-
-class FakeTool:
-    """Stands in for a ToolboxTool. Raises `error` when set."""
-
-    def __init__(self, name: str, result: str, auth: bool = False) -> None:
-        self.name = name
-        self.result = result
-        self.error: Exception | None = None
-        self.calls: list[dict[str, Any]] = []
-        required = {"user_id": ["my_google_service"]} if auth else {}
-        # Read by react_graph.__get_tool_to_run.
-        self._ToolboxTool__core_tool = SimpleNamespace(
-            _required_authz_tokens=[], _required_authn_params=required
-        )
-
-    def add_auth_token_getters(self, _getters):
-        return self
-
-    async def ainvoke(self, args):
-        self.calls.append(args)
-        if self.error:
-            raise self.error
-        return self.result
-
-
-class FakeModel:
-    """Scripted chat model. Fails on prompts that ask it to."""
-
-    def __init__(self) -> None:
-        # Set to make the model fail when it sees a tool result.
-        self.fail_after_tool = False
-
-    def reply(self, prompt_value) -> AIMessage:
-        last = prompt_value.to_messages()[-1]
-        if isinstance(last, HumanMessage):
-            if last.content == "boom":
-                raise RuntimeError("Vertex AI unavailable")
-            if last.content == "search airports":
-                return AIMessage(
-                    content="",
-                    tool_calls=[{"id": "s1", "name": "search_airports", "args": {}}],
-                )
-            if last.content == "book CY 888":
-                return AIMessage(
-                    content="",
-                    tool_calls=[{"id": "b1", "name": "insert_ticket", "args": FLIGHT}],
-                )
-            if last.content.startswith("I changed my mind"):
-                raise RuntimeError("rate limited")
-        if isinstance(last, ToolMessage):
-            if self.fail_after_tool:
-                raise RuntimeError("rate limited")
-            return AIMessage(content=f"Tool said: {last.content}")
-        return AIMessage(content=f"You said: {last.content}")
+from agent.testing_fakes import FLIGHT, FakeModel, fake_graph, fake_tools
 
 
 @pytest.fixture
@@ -104,33 +38,12 @@ def model() -> FakeModel:
 
 @pytest.fixture
 def tools() -> SimpleNamespace:
-    return SimpleNamespace(
-        search_airports=FakeTool("search_airports", '[{"iata": "SFO"}]'),
-        insert_ticket=FakeTool("insert_ticket", "null", auth=True),
-        validate_ticket=FakeTool("validate_ticket", json.dumps([FLIGHT])),
-    )
+    return fake_tools()
 
 
 @pytest.fixture
 def agent(model: FakeModel, tools: SimpleNamespace) -> Iterator[agent_module.Agent]:
-    class FakeChatVertexAI:
-        def __init__(self, **_: Any) -> None:
-            pass
-
-        def bind_tools(self, _tools):
-            return RunnableLambda(model.reply)
-
-    async def initialize_tools():
-        return (
-            [tools.search_airports, tools.insert_ticket],
-            tools.insert_ticket,
-            tools.validate_ticket,
-        )
-
-    with (
-        patch.object(agent_module, "initialize_tools", initialize_tools),
-        patch.object(react_graph, "ChatVertexAI", FakeChatVertexAI),
-    ):
+    with fake_graph(model, tools):
         a = agent_module.Agent()
         session: dict[str, Any] = {}
         asyncio.run(a.user_session_create(session))
@@ -172,10 +85,18 @@ def contents(agent, message_type) -> list:
 def test_model_error_is_recorded_once(agent):
     response = invoke(agent, "boom")
 
-    assert response["output"] == agent_module.CHAT_ERROR_MESSAGE
+    assert response["output"] == react_graph.CHAT_ERROR_MESSAGE
     assert contents(agent, HumanMessage).count("boom") == 1
-    assert contents(agent, AIMessage)[-1] == agent_module.CHAT_ERROR_MESSAGE
+    assert contents(agent, AIMessage)[-1] == react_graph.CHAT_ERROR_MESSAGE
     assert_consistent(agent)
+
+
+def test_same_failing_prompt_twice_is_recorded_twice(agent):
+    invoke(agent, "boom")
+    invoke(agent, "boom")
+
+    assert contents(agent, HumanMessage).count("boom") == 2
+    assert contents(agent, AIMessage).count(react_graph.CHAT_ERROR_MESSAGE) == 2
 
 
 def test_error_after_tool_call_keeps_history_valid(agent, model, tools):
@@ -183,7 +104,9 @@ def test_error_after_tool_call_keeps_history_valid(agent, model, tools):
 
     response = invoke(agent, "search airports")
 
-    assert response["output"] == agent_module.CHAT_ERROR_MESSAGE
+    assert response["output"] == react_graph.CHAT_ERROR_MESSAGE
+    # The tool that ran before the failure is reported.
+    assert [t["tool_call_id"] for t in response["trace"]] == ["search_airports"]
     assert tools.search_airports.calls == [{}]
     # The user's message was already checkpointed; it must not be duplicated.
     assert contents(agent, HumanMessage).count("search airports") == 1
@@ -204,10 +127,28 @@ def test_insert_ticket_error_finishes_the_run(agent, tools):
     assert response["output"] == react_graph.BOOKING_ERROR_MESSAGE
     assert contents(agent, HumanMessage)[-1] == "Looks good to me. Book it!"
     assert contents(agent, AIMessage)[-1] == react_graph.BOOKING_ERROR_MESSAGE
+    # The booking confirmation's own tool call is never answered, also on
+    # success, so only check that the run ended.
     assert_finished(agent)
     # The next message starts a new run rather than resuming the booking.
     assert invoke(agent, "hi")["output"] == "You said: hi"
     assert tools.insert_ticket.calls == [FLIGHT]
+
+
+def test_insert_ticket_auth_error_is_a_booking_error(agent, tools):
+    assert "confirmation" in invoke(agent, "book CY 888")
+
+    # Preparing the tool with the user's auth token fails, inside the node.
+    with patch.object(
+        tools.insert_ticket,
+        "add_auth_token_getters",
+        side_effect=RuntimeError("token refresh failed"),
+    ):
+        response = asyncio.run(agent.user_session_insert_ticket(agent.session_id))
+
+    assert response["output"] == react_graph.BOOKING_ERROR_MESSAGE
+    assert contents(agent, HumanMessage)[-1] == "Looks good to me. Book it!"
+    assert_finished(agent)
 
 
 def test_booking_validation_error_closes_pending_booking(agent, tools):
@@ -215,8 +156,10 @@ def test_booking_validation_error_closes_pending_booking(agent, tools):
 
     response = invoke(agent, "book CY 888")
 
-    assert response["output"] == agent_module.CHAT_ERROR_MESSAGE
+    assert response["output"] == react_graph.CHAT_ERROR_MESSAGE
     assert "confirmation" not in response
+    pending = [m for m in state(agent).values["messages"] if type(m) is ToolMessage]
+    assert [m.content for m in pending] == [agent_module.FAILED_TOOL_RESULT]
     assert_consistent(agent)
     assert invoke(agent, "hi")["output"] == "You said: hi"
 
@@ -226,11 +169,24 @@ def test_decline_error_is_recorded_once(agent):
 
     response = asyncio.run(agent.user_session_decline_ticket(agent.session_id))
 
-    assert response["output"] == agent_module.GENERIC_ERROR_MESSAGE
+    assert response["output"] == react_graph.GENERIC_ERROR_MESSAGE
     decline = "I changed my mind. Decline ticket booking."
     assert contents(agent, HumanMessage).count(decline) == 1
-    assert contents(agent, AIMessage)[-1] == agent_module.GENERIC_ERROR_MESSAGE
+    assert contents(agent, AIMessage)[-1] == react_graph.GENERIC_ERROR_MESSAGE
     assert_finished(agent)
+
+
+def test_failure_while_recording_the_error_still_answers(agent, caplog):
+    graph = agent._langgraph_app
+    with (
+        patch.object(graph, "update_state", side_effect=RuntimeError("disk full")),
+        caplog.at_level(logging.ERROR),
+    ):
+        response = invoke(agent, "boom")
+
+    assert response["output"] == react_graph.CHAT_ERROR_MESSAGE
+    assert "Vertex AI unavailable" in caplog.text
+    assert "disk full" in caplog.text
 
 
 def test_error_is_logged_with_traceback(agent, caplog):

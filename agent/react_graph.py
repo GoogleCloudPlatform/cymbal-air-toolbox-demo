@@ -43,7 +43,11 @@ logger = logging.getLogger(__name__)
 # AIMessage without tool calls ends after this node.
 AGENT_NODE = "agent"
 
+# Shown to the user, and recorded in the graph state, when a request fails.
+# static/index.js shows the same texts when a request returns an HTTP error.
+CHAT_ERROR_MESSAGE = "Sorry, we couldn't answer your question 😢"
 BOOKING_ERROR_MESSAGE = "Sorry, flight booking failed. 😢"
+GENERIC_ERROR_MESSAGE = "Sorry, something went wrong. 😢"
 
 
 class UserState(TypedDict):
@@ -276,9 +280,9 @@ async def create_graph(
         if hasattr(last_message, "tool_calls") and len(last_message.tool_calls) > 0:
             tool_call = last_message.tool_calls[0]
             tool_args = tool_call.get("args")
-            __insert_ticket = __get_tool_to_run(insert_ticket, config)
             human_message = HumanMessage(content="Looks good to me. Book it!")
             try:
+                __insert_ticket = __get_tool_to_run(insert_ticket, config)
                 output = await __insert_ticket.ainvoke(tool_args)
             except Exception:
                 # Handle the error here, like tool_node does, so the run still
