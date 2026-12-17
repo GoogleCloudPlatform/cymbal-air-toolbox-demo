@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.7.0](https://github.com/GoogleCloudPlatform/cymbal-air-toolbox-demo/compare/v0.6.0...v0.7.0) (2026-12-17)
+
+
+### Features
+
+* use semantic search from mcp-toolbox ([#664](https://github.com/GoogleCloudPlatform/cymbal-air-toolbox-demo/issues/664)) ([fbedfff](https://github.com/GoogleCloudPlatform/cymbal-air-toolbox-demo/commit/fbedfff87b9d88079c6ab86835a97a9a56a92777))
+
+
+### Bug Fixes
+
+* **deps:** upgrade toolbox-langchain to 1.4.0 to fix authenticated tools ([#689](https://github.com/GoogleCloudPlatform/cymbal-air-toolbox-demo/issues/689)) ([0735acc](https://github.com/GoogleCloudPlatform/cymbal-air-toolbox-demo/commit/0735acc03e1bd9c727ce544d23f17c238bcdee0c))
+
 ## [0.6.0](https://github.com/GoogleCloudPlatform/cymbal-air-toolbox-demo/compare/v0.5.0...v0.6.0) (2026-11-20)
 
 
