@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
 import uuid
 from typing import Annotated, Literal, Sequence, TypedDict
 
@@ -34,6 +33,7 @@ from toolbox_langchain import ToolboxTool
 from .tools import (
     get_auth_tools,
     get_confirmation_needing_tools,
+    parse_rows,
 )
 
 
@@ -228,8 +228,7 @@ async def create_graph(
             tool_call = last_message.tool_calls[0]
             # Run ticket validation and return the correct ticket information
             flight_info = await validate_ticket.ainvoke(tool_call.get("args"))
-            flight_info = json.loads(flight_info)
-            flight_info = flight_info[0]
+            flight_info = parse_rows(flight_info)[0]
 
             new_message = AIMessage(
                 content="Please confirm if you would like to book the ticket.",

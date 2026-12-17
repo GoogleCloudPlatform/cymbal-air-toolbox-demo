@@ -14,12 +14,11 @@
 
 import asyncio
 import csv
-import json
 from datetime import time
 
 from toolbox_core import ToolboxClient
 
-from agent.tools import TOOLBOX_URL
+from agent.tools import TOOLBOX_URL, parse_rows
 from models import Airport, Amenity, Flight, Policy
 
 
@@ -50,13 +49,13 @@ async def export_data() -> tuple[
             return time(hour, minute, second, microsecond_part)
         return dct
 
-    airports = [Airport.model_validate(a) for a in json.loads(airport_results)]
+    airports = [Airport.model_validate(a) for a in parse_rows(airport_results)]
     amenities = [
         Amenity.model_validate(a)
-        for a in json.loads(amenity_results, object_hook=time_parser)
+        for a in parse_rows(amenity_results, object_hook=time_parser)
     ]
-    flights = [Flight.model_validate(f) for f in json.loads(flights_results)]
-    policies = [Policy.model_validate(p) for p in json.loads(policy_results)]
+    flights = [Flight.model_validate(f) for f in parse_rows(flights_results)]
+    policies = [Policy.model_validate(p) for p in parse_rows(policy_results)]
 
     return airports, amenities, flights, policies
 
