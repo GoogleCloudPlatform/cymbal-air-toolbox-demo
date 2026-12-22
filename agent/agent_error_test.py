@@ -86,6 +86,7 @@ def test_model_error_is_recorded_once(agent):
     response = invoke(agent, "boom")
 
     assert response["output"] == react_graph.CHAT_ERROR_MESSAGE
+    assert response["error"] is True
     assert contents(agent, HumanMessage).count("boom") == 1
     assert contents(agent, AIMessage)[-1] == react_graph.CHAT_ERROR_MESSAGE
     assert_consistent(agent)
@@ -125,6 +126,7 @@ def test_insert_ticket_error_finishes_the_run(agent, tools):
     response = asyncio.run(agent.user_session_insert_ticket(agent.session_id))
 
     assert response["output"] == react_graph.BOOKING_ERROR_MESSAGE
+    assert response["error"] is True
     assert contents(agent, HumanMessage)[-1] == "Looks good to me. Book it!"
     assert contents(agent, AIMessage)[-1] == react_graph.BOOKING_ERROR_MESSAGE
     # The booking confirmation's own tool call is never answered, also on
@@ -164,12 +166,14 @@ def test_booking_validation_error_closes_pending_booking(agent, tools):
     assert invoke(agent, "hi")["output"] == "You said: hi"
 
 
-def test_decline_error_is_recorded_once(agent):
+def test_decline_error_is_recorded_once(agent, model):
+    model.fail_on_decline = True
     assert "confirmation" in invoke(agent, "book CY 888")
 
     response = asyncio.run(agent.user_session_decline_ticket(agent.session_id))
 
     assert response["output"] == react_graph.GENERIC_ERROR_MESSAGE
+    assert response["error"] is True
     decline = "I changed my mind. Decline ticket booking."
     assert contents(agent, HumanMessage).count(decline) == 1
     assert contents(agent, AIMessage)[-1] == react_graph.GENERIC_ERROR_MESSAGE
@@ -196,3 +200,108 @@ def test_error_is_logged_with_traceback(agent, caplog):
     record = next(r for r in caplog.records if r.levelno == logging.ERROR)
     assert record.exc_info is not None
     assert "Vertex AI unavailable" in caplog.text
+
+
+def test_booking_succeeds(agent, tools):
+    assert "confirmation" in invoke(agent, "book CY 888")
+
+    response = asyncio.run(agent.user_session_insert_ticket(agent.session_id))
+
+    assert response["output"] == "Your flight has been successfully booked."
+    assert "error" not in response
+    assert tools.insert_ticket.calls == [FLIGHT]
+    assert_finished(agent)
+
+
+def test_insert_ticket_error_result_is_a_booking_error(agent, tools, caplog):
+    # Toolbox returns tool errors as the result instead of raising.
+    db_error = "unable to execute query: duplicate key value"
+    tools.insert_ticket.result = db_error
+    assert "confirmation" in invoke(agent, "book CY 888")
+
+    with caplog.at_level(logging.ERROR):
+        response = asyncio.run(agent.user_session_insert_ticket(agent.session_id))
+
+    assert response["output"] == react_graph.BOOKING_ERROR_MESSAGE
+    assert response["error"] is True
+    assert db_error in caplog.text
+    assert contents(agent, AIMessage)[-1] == react_graph.BOOKING_ERROR_MESSAGE
+    assert db_error not in contents(agent, AIMessage)
+    assert_finished(agent)
+
+
+def test_confirm_error_outside_the_node_records_the_confirmation(agent):
+    assert "confirmation" in invoke(agent, "book CY 888")
+
+    # Resuming fails before insert_ticket_node adds the user's confirmation.
+    graph = agent._langgraph_app
+    with patch.object(graph, "ainvoke", side_effect=RuntimeError("checkpoint lost")):
+        response = asyncio.run(agent.user_session_insert_ticket(agent.session_id))
+
+    assert response["output"] == react_graph.BOOKING_ERROR_MESSAGE
+    assert contents(agent, HumanMessage)[-1] == react_graph.BOOKING_CONFIRM_MESSAGE
+    assert contents(agent, AIMessage)[-1] == react_graph.BOOKING_ERROR_MESSAGE
+    assert_finished(agent)
+
+
+def test_decline_succeeds(agent, tools):
+    assert "confirmation" in invoke(agent, "book CY 888")
+
+    response = asyncio.run(agent.user_session_decline_ticket(agent.session_id))
+
+    decline = react_graph.BOOKING_DECLINE_MESSAGE
+    assert response["output"] == f"You said: {decline}"
+    assert "error" not in response
+    assert contents(agent, HumanMessage).count(decline) == 1
+    assert tools.insert_ticket.calls == []
+    assert_finished(agent)
+
+
+def test_decline_state_update_error_is_recorded(agent):
+    assert "confirmation" in invoke(agent, "book CY 888")
+
+    # Adding the user's decline to the graph state fails once.
+    graph = agent._langgraph_app
+    update_state = graph.update_state
+    failures = [RuntimeError("disk full")]
+
+    def flaky_update_state(*args, **kwargs):
+        if failures:
+            raise failures.pop()
+        return update_state(*args, **kwargs)
+
+    with patch.object(graph, "update_state", side_effect=flaky_update_state):
+        response = asyncio.run(agent.user_session_decline_ticket(agent.session_id))
+
+    assert response["output"] == react_graph.GENERIC_ERROR_MESSAGE
+    decline = react_graph.BOOKING_DECLINE_MESSAGE
+    assert contents(agent, HumanMessage).count(decline) == 1
+    assert contents(agent, AIMessage)[-1] == react_graph.GENERIC_ERROR_MESSAGE
+    assert_finished(agent)
+
+
+def test_unreadable_state_still_answers(agent, caplog):
+    graph = agent._langgraph_app
+    with (
+        patch.object(graph, "get_state", side_effect=KeyError("messages")),
+        caplog.at_level(logging.ERROR),
+    ):
+        response = invoke(agent, "hi")
+
+    assert response == {
+        "output": react_graph.CHAT_ERROR_MESSAGE,
+        "trace": [],
+        "error": True,
+    }
+    assert "KeyError" in caplog.text
+
+
+def test_unknown_tool_is_answered(agent):
+    response = invoke(agent, "call unknown tool")
+
+    assert response["output"] == "Tool said: Error: Tool 'no_such_tool' not found."
+    tool_message = next(
+        m for m in state(agent).values["messages"] if isinstance(m, ToolMessage)
+    )
+    assert tool_message.name == "no_such_tool"
+    assert_consistent(agent)

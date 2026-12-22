@@ -38,7 +38,8 @@ FLIGHT = {
 
 
 class FakeTool:
-    """Stands in for a ToolboxTool. Raises `error` when it is set."""
+    """Stands in for a ToolboxTool. Raises `error` when it is set, and returns
+    `result` otherwise."""
 
     def __init__(self, name: str, result: str, auth: bool = False) -> None:
         self.name = name
@@ -67,6 +68,8 @@ class FakeModel:
     def __init__(self) -> None:
         # Set to make the model fail when it sees a tool result.
         self.fail_after_tool = False
+        # Set to make the model fail when the user declines a booking.
+        self.fail_on_decline = False
 
     def reply(self, prompt_value) -> AIMessage:
         last = prompt_value.to_messages()[-1]
@@ -79,12 +82,17 @@ class FakeModel:
                     content="",
                     tool_calls=[{"id": "s1", "name": "search_airports", "args": {}}],
                 )
+            if content == "call unknown tool":
+                return AIMessage(
+                    content="",
+                    tool_calls=[{"id": "u1", "name": "no_such_tool", "args": {}}],
+                )
             if content == "book CY 888":
                 return AIMessage(
                     content="",
                     tool_calls=[{"id": "b1", "name": "insert_ticket", "args": FLIGHT}],
                 )
-            if content.startswith("I changed my mind"):
+            if content.startswith("I changed my mind") and self.fail_on_decline:
                 raise RuntimeError("rate limited")
         if isinstance(last, ToolMessage):
             if self.fail_after_tool:

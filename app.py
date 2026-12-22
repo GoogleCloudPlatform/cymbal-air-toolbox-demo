@@ -148,15 +148,16 @@ async def chat_handler(request: Request, prompt: str = Body(embed=True)):
         raise HTTPException(
             status_code=400, detail="Error: Invoke index handler before start chatting"
         )
+    agent = await get_agent(request)
 
     # Add user message to chat history
     request.session["history"].append({"type": "human", "data": {"content": prompt}})
-    agent = request.app.state.agent
     response = await agent.user_session_invoke(request.session["uuid"], prompt)
-    output = response.get("output")
+    output = response["output"]
     confirmation = response.get("confirmation")
     trace = response.get("trace")
     request.session["history"].append({"type": "ai", "data": {"content": output}})
+    raise_if_error(response)
     # Return assistant response
     if confirmation:
         return json.dumps(
@@ -176,6 +177,26 @@ async def chat_handler(request: Request, prompt: str = Body(embed=True)):
         )
 
 
+async def get_agent(request: Request) -> Agent:
+    """Returns the agent, with a session for the user's session cookie."""
+    agent = request.app.state.agent
+    if not agent.user_session_exist(request.session["uuid"]):
+        # Agent sessions are kept in memory, so they are lost when the server
+        # restarts, while the session cookie isn't. Re-create the agent session
+        # from the chat history.
+        await agent.user_session_create(request.session)
+    return agent
+
+
+def raise_if_error(response: dict[str, Any]):
+    """
+    Raises an HTTP error if the agent failed. Call it after adding the error to
+    the chat history: the session cookie is still saved with the error response.
+    """
+    if response.get("error"):
+        raise HTTPException(status_code=500, detail=response.get("output"))
+
+
 async def __booking_handler(request: Request, is_confirmed: bool):
     """Common booking handler for flight confirmation and decline"""
     # Note in the history, that the ticket was not booked.
@@ -185,7 +206,7 @@ async def __booking_handler(request: Request, is_confirmed: bool):
         raise HTTPException(
             status_code=400, detail="Error: Invoke index handler before start chatting"
         )
-    agent = request.app.state.agent
+    agent = await get_agent(request)
     uuid = request.session["uuid"]
 
     # Determine the correct agent action and user message based on confirmation
@@ -208,6 +229,7 @@ async def __booking_handler(request: Request, is_confirmed: bool):
             {"type": "ai", "data": {"content": output}},
         ]
     )
+    raise_if_error(response)
     return output
 
 

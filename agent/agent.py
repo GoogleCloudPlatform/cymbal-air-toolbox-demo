@@ -28,8 +28,11 @@ from pytz import timezone
 
 from .react_graph import (
     AGENT_NODE,
+    BOOKING_CONFIRM_MESSAGE,
+    BOOKING_DECLINE_MESSAGE,
     BOOKING_ERROR_MESSAGE,
     CHAT_ERROR_MESSAGE,
+    ERROR_KWARG,
     GENERIC_ERROR_MESSAGE,
     create_graph,
 )
@@ -63,25 +66,27 @@ class Agent:
         return uuid in self._user_sessions
 
     async def user_session_insert_ticket(self, uuid: str) -> Any:
+        # insert_ticket_node adds the user's confirmation to the graph state.
         return await self.user_session_invoke(
-            uuid, None, error_message=BOOKING_ERROR_MESSAGE
+            uuid,
+            None,
+            error_message=BOOKING_ERROR_MESSAGE,
+            resume_prompt=BOOKING_CONFIRM_MESSAGE,
         )
 
     async def user_session_decline_ticket(self, uuid: str) -> dict[str, Any]:
-        config = self.get_config(uuid)
-
         # The user has declined the pending ticket booking. We inject a
         # synthetic HumanMessage to simulate the user explicitly canceling. This
         # state update causes langgraph to re-run its conditional logic. Instead
         # of proceeding with the interrupted tool call, the graph routes to the
         # main agent, which formulates a natural response to the user's
         # "cancellation".
-        human_message = HumanMessage(
-            content="I changed my mind. Decline ticket booking."
-        )
-        self._langgraph_app.update_state(config, {"messages": [human_message]})
         return await self.user_session_invoke(
-            uuid, None, error_message=GENERIC_ERROR_MESSAGE
+            uuid,
+            None,
+            error_message=GENERIC_ERROR_MESSAGE,
+            resume_prompt=BOOKING_DECLINE_MESSAGE,
+            add_resume_prompt=True,
         )
 
     async def user_session_create(self, session: dict[str, Any]):
@@ -120,38 +125,47 @@ class Agent:
         uuid: str,
         user_prompt: Optional[str],
         error_message: str = CHAT_ERROR_MESSAGE,
+        resume_prompt: Optional[str] = None,
+        add_resume_prompt: bool = False,
     ) -> dict[str, Any]:
         """
-        Runs the graph with the user's prompt, or resumes it if there is none.
-        If the run fails, `error_message` is returned (without a "state") and
-        recorded in the graph state, so the conversation stays consistent with
-        the chat history.
+        Runs the graph with the user's prompt, or resumes the interrupted run
+        (a pending booking) if there is none.
+
+        Args:
+            uuid: The user session id.
+            user_prompt: The user's message, which starts a new run.
+            error_message: Returned if the run fails.
+            resume_prompt: When resuming, the user's message for this request.
+            add_resume_prompt: Add `resume_prompt` to the graph state before
+                resuming. Otherwise, the graph is expected to add it.
+
+        If the run fails, the response has "error" set and `error_message` as
+        its "output". The error and the user's message are recorded in the graph
+        state, so the conversation stays consistent with the chat history.
         """
         config = self.get_config(uuid)
-        message_count = len(self._langgraph_app.get_state(config).values["messages"])
-        cur_message_index = message_count - 1
-        if user_prompt:
-            user_query = [HumanMessage(content=user_prompt)]
-            app_input = {"messages": user_query}
-        else:
-            app_input = None
+        prompt = user_prompt or resume_prompt
+        message_count: Optional[int] = None
         try:
+            message_count = len(
+                self._langgraph_app.get_state(config).values["messages"]
+            )
+            cur_message_index = message_count - 1
+            app_input = None
+            if user_prompt:
+                app_input = {"messages": [HumanMessage(content=user_prompt)]}
+            elif resume_prompt and add_resume_prompt:
+                self._langgraph_app.update_state(
+                    config, {"messages": [HumanMessage(content=resume_prompt)]}
+                )
             final_state = await self._langgraph_app.ainvoke(
                 app_input,
                 config=config,
             )
         except Exception:
             logger.exception("Error invoking LangGraph")
-            # Report the tools that ran before the failure.
-            trace = []
-            try:
-                messages = self._langgraph_app.get_state(config).values["messages"]
-                trace = self.retrieve_trace(messages[message_count:])
-                self._record_error(config, user_prompt, message_count, error_message)
-            except Exception:
-                # Still answer the user; the original error is logged above.
-                logger.exception("Error recording the error in the graph state")
-            return {"output": error_message, "trace": trace}
+            return self._error_response(config, prompt, message_count, error_message)
 
         messages = final_state["messages"]
         # Retrieve tracing information
@@ -160,9 +174,13 @@ class Agent:
         last_message = messages[-1]
         output = last_message.content
         # Build final response
-        response = {}
+        response: dict[str, Any] = {}
         response["output"] = output
         response["trace"] = trace
+        # A node handled an error itself (e.g. insert_ticket failed).
+        if getattr(last_message, "additional_kwargs", {}).get(ERROR_KWARG):
+            response["error"] = True
+            return response
         # If needs ticket verification
         has_add_kwargs = hasattr(last_message, "additional_kwargs")
         if has_add_kwargs and last_message.additional_kwargs.get("confirmation"):
@@ -174,6 +192,29 @@ class Agent:
             return response
         response["state"] = final_state
         return response
+
+    def _error_response(
+        self,
+        config: dict[str, Any],
+        user_prompt: Optional[str],
+        message_count: Optional[int],
+        error_message: str,
+    ) -> dict[str, Any]:
+        """Records the error of a failed run, and returns the response."""
+        # Report the tools that ran before the failure.
+        trace = []
+        if message_count is None:
+            # The graph state couldn't be read, so it can't be updated either.
+            logger.error("Not recording the error in the graph state")
+        else:
+            try:
+                messages = self._langgraph_app.get_state(config).values["messages"]
+                trace = self.retrieve_trace(messages[message_count:])
+                self._record_error(config, user_prompt, message_count, error_message)
+            except Exception:
+                # Still answer the user; the original error is logged.
+                logger.exception("Error recording the error in the graph state")
+        return {"output": error_message, "trace": trace, "error": True}
 
     def _record_error(
         self,
