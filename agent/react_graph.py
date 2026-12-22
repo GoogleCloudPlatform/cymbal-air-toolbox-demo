@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import uuid
-from typing import Annotated, Literal, Sequence, TypedDict
+from typing import Annotated, Any, Literal, Optional, Sequence, TypedDict
 
 from langchain_core.messages import (
     AIMessage,
@@ -35,6 +36,100 @@ from .tools import (
     get_confirmation_needing_tools,
     parse_rows,
 )
+
+logger = logging.getLogger(__name__)
+
+# Booking validation (validate_ticket) can reject the model's insert_ticket call:
+# no flight matches its arguments, or the arguments can't be checked at all. The
+# most common cause is an airline name (e.g. "Southwest") instead of its code
+# (e.g. "WN"). The model is told why, and gets one more try in the same run.
+# If that fails too, the user is told instead.
+
+# Set in the additional_kwargs of the ToolMessage answering a rejected
+# insert_ticket call.
+BOOKING_REJECTED = "booking_rejected"
+AIRLINE_CODE_EXAMPLES = (
+    "for example CY for Cymbal Air, UA for United Airlines or WN for Southwest "
+    "Airlines"
+)
+FLIGHT_NOT_FOUND_TOOL_RESULT = "Not booked: no flight matches these details."
+VALIDATION_FAILED_TOOL_RESULT = (
+    "Not booked: these flight details could not be validated."
+)
+AIRLINE_NAME_TOOL_RESULT = (
+    " `airline` must be the 2-letter airline code ("
+    + AIRLINE_CODE_EXAMPLES
+    + "), not the airline name. You passed {airline!r}."
+)
+MATCHING_FIELDS_TOOL_RESULT = (
+    " airline, flight_number, departure_airport and departure_time must match "
+    "an existing flight, with departure_time as YYYY-MM-DD HH:MM:SS. Correct "
+    "the details and try again, or ask the user."
+)
+# Answers the other tool calls of the model's message, which weren't run.
+NOT_EXECUTED_TOOL_RESULT = (
+    "Not executed: the flight booking requested in the same turn could not be "
+    "validated. Call this tool again if you still need it."
+)
+NOT_EXECUTED_BOOKING_TOOL_RESULT = (
+    "Not executed: another flight booking requested in the same turn could not "
+    "be validated. Book one flight at a time."
+)
+FLIGHT_NOT_FOUND_MESSAGE = "I couldn't find {flight}."
+VALIDATION_FAILED_MESSAGE = "I couldn't check the details of {flight}."
+CHECK_DETAILS_MESSAGE = (
+    " Please check the airline, flight number, departure airport and departure "
+    "time, and try again."
+)
+# Added to the user-facing message when the airline isn't a 2-letter code.
+AIRLINE_CODE_HINT = (
+    " It may help to give the airline's 2-letter code, " + AIRLINE_CODE_EXAMPLES + "."
+)
+
+
+def is_airline_code(airline: str) -> bool:
+    return len(airline) == 2 and airline.isalnum()
+
+
+def booking_rejected_tool_result(args: dict, found_none: bool) -> str:
+    """Tells the model why its insert_ticket call was rejected."""
+    result = (
+        FLIGHT_NOT_FOUND_TOOL_RESULT if found_none else VALIDATION_FAILED_TOOL_RESULT
+    )
+    airline = str(args.get("airline") or "")
+    if airline and not is_airline_code(airline):
+        result += AIRLINE_NAME_TOOL_RESULT.format(airline=airline)
+    return result + MATCHING_FIELDS_TOOL_RESULT
+
+
+def booking_rejected_message(args: dict, found_none: bool) -> str:
+    """Tells the user that the flight couldn't be booked."""
+    flight = " ".join(
+        str(args[key]) for key in ("airline", "flight_number") if args.get(key)
+    )
+    flight = f"flight {flight}" if flight else "that flight"
+    if args.get("departure_airport"):
+        flight += f" from {args['departure_airport']}"
+    if args.get("departure_time"):
+        flight += f" departing {args['departure_time']}"
+    template = FLIGHT_NOT_FOUND_MESSAGE if found_none else VALIDATION_FAILED_MESSAGE
+    message = template.format(flight=flight) + CHECK_DETAILS_MESSAGE
+    airline = str(args.get("airline") or "")
+    if airline and not is_airline_code(airline):
+        message += AIRLINE_CODE_HINT
+    return message
+
+
+def booking_rejected_earlier_in_run(messages: Sequence[BaseMessage]) -> bool:
+    """Whether booking validation already rejected a call since the user spoke."""
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            return False
+        if isinstance(message, ToolMessage) and message.additional_kwargs.get(
+            BOOKING_REJECTED
+        ):
+            return True
+    return False
 
 
 class UserState(TypedDict):
@@ -124,7 +219,11 @@ async def create_graph(
             |
             +-- (No) -> Tools -> Agent
             |
-            +-- (Yes) -> Booking Validation -> Insert Ticket -> [*]
+            +-- (Yes) -> Booking Validation
+                |
+                +-- (Valid) -> [user confirms] -> Insert Ticket -> [*]
+                |
+                +-- (Invalid) -> Agent (once per run, then [*])
     """
 
     # tool node
@@ -224,11 +323,25 @@ async def create_graph(
         """
         messages = state["messages"]
         last_message = messages[-1]
-        if hasattr(last_message, "tool_calls") and len(last_message.tool_calls) > 0:
-            tool_call = last_message.tool_calls[0]
-            # Run ticket validation and return the correct ticket information
-            flight_info = await validate_ticket.ainvoke(tool_call.get("args"))
-            flight_info = parse_rows(flight_info)[0]
+        tool_calls = getattr(last_message, "tool_calls", None) or []
+        # agent_should_continue routes here if any of the calls is insert_ticket.
+        tool_call = next(
+            (call for call in tool_calls if call.get("name") == "insert_ticket"), None
+        )
+        args = (tool_call.get("args") if tool_call else None) or {}
+        flights: Optional[list[dict[str, Any]]]
+        try:
+            if tool_call is None:
+                raise ValueError("No insert_ticket call to validate.")
+            # Run ticket validation and return the correct ticket information.
+            # Toolbox returns tool errors as text, which parse_rows can't parse.
+            flights = parse_rows(await validate_ticket.ainvoke(args))
+        except Exception:
+            logger.exception("Booking validation failed")
+            flights = None
+
+        if tool_call is not None and flights:
+            flight_info = flights[0]
 
             new_message = AIMessage(
                 content="Please confirm if you would like to book the ticket.",
@@ -243,9 +356,42 @@ async def create_graph(
             )
             return {"messages": [new_message]}
 
-    def booking_should_continue(state: UserState) -> Literal["continue", "agent"]:
+        # The booking can't proceed. Answer every tool call of the model's
+        # message: Gemini needs as many function responses as function calls.
+        found_none = flights is not None
+        tool_messages: list[BaseMessage] = []
+        for call in tool_calls:
+            additional_kwargs = {}
+            if call is tool_call:
+                content = booking_rejected_tool_result(args, found_none)
+                additional_kwargs[BOOKING_REJECTED] = True
+            elif call.get("name") == "insert_ticket":
+                content = NOT_EXECUTED_BOOKING_TOOL_RESULT
+            else:
+                content = NOT_EXECUTED_TOOL_RESULT
+            tool_messages.append(
+                ToolMessage(
+                    name=call.get("name"),
+                    content=content,
+                    tool_call_id=call.get("id"),
+                    additional_kwargs=additional_kwargs,
+                )
+            )
+        if not booking_rejected_earlier_in_run(messages[:-1]):
+            # Back to the model, so it can correct the details (e.g. use the
+            # airline code) or explain the problem to the user.
+            return {"messages": tool_messages}
+        # The model already had another try in this run. Tell the user instead
+        # of retrying again.
+        ai_message = AIMessage(content=booking_rejected_message(args, found_none))
+        return {"messages": tool_messages + [ai_message]}
+
+    def booking_should_continue(
+        state: UserState,
+    ) -> Literal["continue", "agent", "end"]:
         """
-        Function to determine which node is called after human response on ticket booking.
+        Function to determine which node is called after booking validation,
+        and again after the user declines the booking.
         """
         messages = state["messages"]
         last_message = messages[-1]
@@ -253,7 +399,11 @@ async def create_graph(
         # "insert_ticket" node to proceed with booking.
         if hasattr(last_message, "tool_calls") and len(last_message.tool_calls) > 0:
             return "continue"
-        # Otherwise, send response back to agent
+        # Booking validation failed again, and the user has been told.
+        if isinstance(last_message, AIMessage):
+            return "end"
+        # Otherwise (booking validation failed, or the user declined), send the
+        # response back to the agent.
         return "agent"
 
     async def insert_ticket_node(state: UserState, config: RunnableConfig):
@@ -311,13 +461,15 @@ async def create_graph(
     llm_graph.add_conditional_edges(
         BOOKING_VALIDATION_NODE,
         booking_should_continue,
-        {"continue": INSERT_TICKET_NODE, "agent": AGENT_NODE},
+        {"continue": INSERT_TICKET_NODE, "agent": AGENT_NODE, "end": END},
     )
     llm_graph.add_edge(INSERT_TICKET_NODE, END)
     llm_graph.add_edge(REQUEST_LOGIN_NODE, END)
 
-    # Compile graph into a LangChain Runnable
+    # Compile graph into a LangChain Runnable. The run stops before booking, so
+    # that the user can confirm or decline. (Stopping after booking validation
+    # would also stop when validation fails and the model should retry.)
     langgraph_app = llm_graph.compile(
-        checkpointer=checkpointer, debug=debug, interrupt_after=["booking_validation"]
+        checkpointer=checkpointer, debug=debug, interrupt_before=[INSERT_TICKET_NODE]
     )
     return langgraph_app
