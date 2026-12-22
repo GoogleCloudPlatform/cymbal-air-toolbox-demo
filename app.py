@@ -71,6 +71,8 @@ async def index(request: Request):
             "request": request,
             "messages": request.session["history"],
             "client_id": request.app.state.client_id,
+            # Tells the page to resume a request that was waiting for login.
+            "resume_pending": __can_resume(request),
             "user_img": (
                 request.session["user_info"]["user_img"]
                 if "user_info" in request.session
@@ -107,9 +109,12 @@ async def login_google(
     agent.set_user_session_header(session["uuid"], str(user_id_token))
     print("Logged in to Google.")
 
-    welcome_text = (
-        f"Welcome to Cymbal Air, {session['user_info']['name']}! How may I assist you?"
-    )
+    if agent.user_session_pending_login(session["uuid"]):
+        # A request is waiting for this login. The page resumes it via /resume
+        # once it reloads, so the user doesn't have to repeat it.
+        welcome_text = f"Thanks for signing in, {session['user_info']['name']}!"
+    else:
+        welcome_text = f"Welcome to Cymbal Air, {session['user_info']['name']}! How may I assist you?"
     if len(request.session["history"]) == 1:
         session["history"][0] = {
             "type": "ai",
@@ -153,7 +158,42 @@ async def chat_handler(request: Request, prompt: str = Body(embed=True)):
     request.session["history"].append({"type": "human", "data": {"content": prompt}})
     agent = request.app.state.agent
     response = await agent.user_session_invoke(request.session["uuid"], prompt)
-    output = response.get("output")
+    return __chat_response(request, response)
+
+
+@routes.post("/resume", response_class=PlainTextResponse)
+async def resume_handler(request: Request):
+    """Resumes a request that was paused because the user had to log in."""
+    if "uuid" not in request.session:
+        raise HTTPException(
+            status_code=400, detail="Error: Invoke index handler before start chatting"
+        )
+    if not __can_resume(request):
+        return json.dumps({"type": "none"})
+    agent = request.app.state.agent
+    # Returns None if the request was already resumed, e.g. by another tab.
+    response = await agent.user_session_resume(request.session["uuid"])
+    if response is None:
+        return json.dumps({"type": "none"})
+    return __chat_response(request, response)
+
+
+def __can_resume(request: Request) -> bool:
+    """Whether a request is waiting for login and the user is now logged in."""
+    uuid = request.session.get("uuid")
+    agent = request.app.state.agent
+    return bool(
+        uuid
+        # user_info is only non-empty if the ID token was verified.
+        and request.session.get("user_info")
+        and agent.get_user_id_token(uuid)
+        and agent.user_session_pending_login(uuid)
+    )
+
+
+def __chat_response(request: Request, response: dict[str, Any]) -> str:
+    """Records the agent response in the chat history and serializes it."""
+    output: str = response["output"]
     confirmation = response.get("confirmation")
     trace = response.get("trace")
     request.session["history"].append({"type": "ai", "data": {"content": output}})
@@ -169,7 +209,9 @@ async def chat_handler(request: Request, prompt: str = Body(embed=True)):
     else:
         return json.dumps(
             {
-                "type": "message",
+                "type": (
+                    "login_required" if response.get("login_required") else "message"
+                ),
                 "content": markdown(output),
                 "trace": trace,
             }

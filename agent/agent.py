@@ -25,11 +25,23 @@ from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.memory import MemorySaver
 from pytz import timezone
 
-from .react_graph import create_graph
+from .react_graph import (
+    AWAIT_LOGIN_NODE,
+    LOGIN_REQUIRED_MESSAGE,
+    MOVED_ON_TOOL_RESULT,
+    close_pending_tool_calls,
+    create_graph,
+)
 from .tools import initialize_tools
 
 DEBUG = bool(os.getenv("DEBUG", default=False))
 set_verbose(DEBUG)
+# Returned when a booking is confirmed or declined from a stale confirmation
+# card while the conversation is waiting for the user to log in.
+STALE_BOOKING_RESPONSE: dict[str, Any] = {
+    "output": "There is no booking waiting for confirmation.",
+    "trace": [],
+}
 BASE_HISTORY = {
     "type": "ai",
     "data": {"content": "Welcome to Cymbal Air!  How may I assist you?"},
@@ -52,9 +64,14 @@ class Agent:
         return uuid in self._user_sessions
 
     async def user_session_insert_ticket(self, uuid: str) -> Any:
+        if self.user_session_pending_login(uuid):
+            # A stale confirmation must not resume a call waiting for login.
+            return dict(STALE_BOOKING_RESPONSE)
         return await self.user_session_invoke(uuid, None)
 
     async def user_session_decline_ticket(self, uuid: str) -> dict[str, Any]:
+        if self.user_session_pending_login(uuid):
+            return dict(STALE_BOOKING_RESPONSE)
         config = self.get_config(uuid)
 
         # The user has declined the pending ticket booking. We inject a
@@ -104,9 +121,15 @@ class Agent:
         self, uuid: str, user_prompt: Optional[str]
     ) -> dict[str, Any]:
         config = self.get_config(uuid)
-        cur_message_index = (
-            len(self._langgraph_app.get_state(config).values["messages"]) - 1
-        )
+        cancelled = False
+        if user_prompt:
+            # If the user sent a new message instead of signing in, drop the
+            # tool calls that were waiting for login, so the new message starts
+            # a fresh run and no tool call is left without a response.
+            cancelled = self._cancel_pending_login(config)
+        messages = self._langgraph_app.get_state(config).values["messages"]
+        # Don't report the dropped tool calls in this response's trace.
+        cur_message_index = len(messages) if cancelled else len(messages) - 1
         if user_prompt:
             user_query = [HumanMessage(content=user_prompt)]
             app_input = {"messages": user_query}
@@ -123,9 +146,16 @@ class Agent:
         last_message = messages[-1]
         output = last_message.content
         # Build final response
-        response = {}
+        response: dict[str, Any] = {}
         response["output"] = output
         response["trace"] = trace
+        # If the graph paused because a tool call needs the user to log in. The
+        # message is only shown to the user, not added to the graph state, so
+        # that the pending tool call stays the last message.
+        if self.user_session_pending_login(uuid):
+            response["output"] = LOGIN_REQUIRED_MESSAGE
+            response["login_required"] = True
+            return response
         # If needs ticket verification
         has_add_kwargs = hasattr(last_message, "additional_kwargs")
         if has_add_kwargs and last_message.additional_kwargs.get("confirmation"):
@@ -137,6 +167,36 @@ class Agent:
             return response
         response["state"] = final_state
         return response
+
+    def user_session_pending_login(self, uuid: str) -> bool:
+        """Whether the session's graph is paused waiting for the user to log in."""
+        if self._langgraph_app is None:
+            return False
+        state = self._langgraph_app.get_state(self.get_config(uuid))
+        return AWAIT_LOGIN_NODE in state.next
+
+    async def user_session_resume(self, uuid: str) -> Optional[dict[str, Any]]:
+        """
+        Resumes a graph that was paused waiting for the user to log in, so the
+        tool call that needed authentication runs without the user having to
+        repeat their request. Returns None if nothing was waiting.
+        """
+        if not self.user_session_pending_login(uuid):
+            return None
+        return await self.user_session_invoke(uuid, None)
+
+    def _cancel_pending_login(self, config: dict[str, Any]) -> bool:
+        """Drops tool calls waiting for login, if any. Returns whether it did."""
+        state = self._langgraph_app.get_state(config)
+        if AWAIT_LOGIN_NODE not in state.next:
+            return False
+        tool_messages = close_pending_tool_calls(
+            state.values["messages"][-1], MOVED_ON_TOOL_RESULT
+        )
+        self._langgraph_app.update_state(
+            config, {"messages": tool_messages}, as_node=AWAIT_LOGIN_NODE
+        )
+        return True
 
     def retrieve_trace(self, messages: Sequence[BaseMessage]):
         trace = []

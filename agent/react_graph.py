@@ -36,6 +36,28 @@ from .tools import (
     parse_rows,
 )
 
+# Node that gates tool calls requiring authentication. The graph is compiled to
+# pause *before* this node, so a tool call made while the user is signed out is
+# kept in the graph state until the user signs in and the graph is resumed.
+AWAIT_LOGIN_NODE = "await_login"
+
+# Shown when the graph pauses for login. The pending tool call is kept.
+LOGIN_REQUIRED_MESSAGE = (
+    "This action requires you to be signed in. Please sign in and I'll pick up "
+    "right where we left off."
+)
+# Shown when the graph is resumed but the user is still signed out. The
+# pending tool call is dropped.
+SIGN_IN_AND_RETRY_MESSAGE = (
+    "This action requires you to be signed in. Please sign in and ask again."
+)
+# Results recorded for pending tool calls that are dropped, so that no tool
+# call is left without a response.
+NOT_SIGNED_IN_TOOL_RESULT = (
+    "Not executed: this tool requires the user to be signed in, and they are not."
+)
+MOVED_ON_TOOL_RESULT = "Not executed: the user moved on to a new request."
+
 
 class UserState(TypedDict):
     """
@@ -43,6 +65,19 @@ class UserState(TypedDict):
     """
 
     messages: Annotated[Sequence[BaseMessage], add_messages]
+
+
+def close_pending_tool_calls(message: BaseMessage, reason: str) -> list[ToolMessage]:
+    """
+    Returns a ToolMessage for each tool call in `message`, so that no tool call
+    is left without a response in the conversation history.
+    """
+    return [
+        ToolMessage(
+            name=tool_call["name"], content=reason, tool_call_id=tool_call["id"]
+        )
+        for tool_call in getattr(message, "tool_calls", None) or []
+    ]
 
 
 def __is_logged_in(config: RunnableConfig) -> bool:
@@ -118,7 +153,10 @@ async def create_graph(
         |
         +-- (No) -> Tools -> Agent
         |
-        +-- (Yes, but not logged in) -> [*]
+        +-- (Yes, but not logged in) -> [pause] Await Login
+        |   |   (resumed after the user signs in)
+        |   +-- (Logged in) -> Needs Confirmation? (as below)
+        |   +-- (Still not logged in) -> [*]
         |
         +-- (Yes, and logged in) -> Needs Confirmation?
             |
@@ -180,27 +218,25 @@ async def create_graph(
         res = await model_runnable.ainvoke({"messages": messages}, config)
         return {"messages": [res]}
 
-    def request_login_node(_: UserState):
+    def await_login_node(state: UserState, config: RunnableConfig):
         """
-        If the user needs to log in, this node sends a message to the user.
+        Runs when the graph is resumed after pausing for login. If the user has
+        signed in, the pending tool calls are left in place so that they are
+        routed onwards. Otherwise they are closed and the user is told to sign
+        in.
         """
+        if __is_logged_in(config):
+            return {"messages": []}
+        tool_messages = close_pending_tool_calls(
+            state["messages"][-1], NOT_SIGNED_IN_TOOL_RESULT
+        )
         return {
-            "messages": [
-                AIMessage(
-                    content="This action requires you to be signed in. Please log in and then try again."
-                )
-            ]
+            "messages": [*tool_messages, AIMessage(content=SIGN_IN_AND_RETRY_MESSAGE)]
         }
 
-    def agent_should_continue(
-        state: UserState, config: RunnableConfig
-    ) -> Literal["booking_validation", "continue", "request_login", "end"]:
-        """
-        Function to determine which node is called after the agent node.
-        """
-        messages = state["messages"]
-        last_message = messages[-1]
-
+    def route_tool_calls(
+        last_message: BaseMessage, config: RunnableConfig
+    ) -> Literal["booking_validation", "continue", "await_login", "end"]:
         # First check if the last message has tool calls.
         if not hasattr(last_message, "tool_calls") or len(last_message.tool_calls) == 0:
             return "end"
@@ -209,13 +245,33 @@ async def create_graph(
         for tool_call in last_message.tool_calls:
             if tool_call["name"] in get_auth_tools():
                 if not __is_logged_in(config):
-                    return "request_login"
+                    return "await_login"
             if tool_call["name"] in get_confirmation_needing_tools():
                 if tool_call["name"] == "insert_ticket":
                     return "booking_validation"
 
         # If no special conditions are met, proceed to the "tool" node.
         return "continue"
+
+    def agent_should_continue(
+        state: UserState, config: RunnableConfig
+    ) -> Literal["booking_validation", "continue", "await_login", "end"]:
+        """
+        Function to determine which node is called after the agent node.
+        """
+        return route_tool_calls(state["messages"][-1], config)
+
+    def login_should_continue(
+        state: UserState, config: RunnableConfig
+    ) -> Literal["booking_validation", "continue", "end"]:
+        """
+        Function to determine which node is called after the await login node.
+        """
+        route = route_tool_calls(state["messages"][-1], config)
+        # await_login_node closes the tool calls when the user is not logged
+        # in, so the route can only be "await_login" if the login status
+        # changed in between. End the run rather than pausing again.
+        return "end" if route == "await_login" else route
 
     async def booking_validation_node(state: UserState):
         """
@@ -283,7 +339,6 @@ async def create_graph(
     TOOL_NODE = "tools"
     BOOKING_VALIDATION_NODE = "booking_validation"
     INSERT_TICKET_NODE = "insert_ticket"
-    REQUEST_LOGIN_NODE = "request_login"
 
     # Define a new graph
     llm_graph = StateGraph(UserState)
@@ -291,7 +346,7 @@ async def create_graph(
     llm_graph.add_node(TOOL_NODE, tool_node)
     llm_graph.add_node(BOOKING_VALIDATION_NODE, RunnableLambda(booking_validation_node))
     llm_graph.add_node(INSERT_TICKET_NODE, RunnableLambda(insert_ticket_node))
-    llm_graph.add_node(REQUEST_LOGIN_NODE, request_login_node)
+    llm_graph.add_node(AWAIT_LOGIN_NODE, await_login_node)
 
     # Set agent node as the first node to call
     llm_graph.set_entry_point(AGENT_NODE)
@@ -303,7 +358,7 @@ async def create_graph(
         {
             "continue": TOOL_NODE,
             "booking_validation": BOOKING_VALIDATION_NODE,
-            "request_login": REQUEST_LOGIN_NODE,
+            "await_login": AWAIT_LOGIN_NODE,
             "end": END,
         },
     )
@@ -314,10 +369,21 @@ async def create_graph(
         {"continue": INSERT_TICKET_NODE, "agent": AGENT_NODE},
     )
     llm_graph.add_edge(INSERT_TICKET_NODE, END)
-    llm_graph.add_edge(REQUEST_LOGIN_NODE, END)
+    llm_graph.add_conditional_edges(
+        AWAIT_LOGIN_NODE,
+        login_should_continue,
+        {
+            "continue": TOOL_NODE,
+            "booking_validation": BOOKING_VALIDATION_NODE,
+            "end": END,
+        },
+    )
 
     # Compile graph into a LangChain Runnable
     langgraph_app = llm_graph.compile(
-        checkpointer=checkpointer, debug=debug, interrupt_after=["booking_validation"]
+        checkpointer=checkpointer,
+        debug=debug,
+        interrupt_before=[AWAIT_LOGIN_NODE],
+        interrupt_after=[BOOKING_VALIDATION_NODE],
     )
     return langgraph_app
