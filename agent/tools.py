@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
+from typing import Any
 
 from toolbox_core import auth_methods
 from toolbox_langchain import ToolboxClient
@@ -45,3 +47,15 @@ def get_auth_tools():
         "insert_ticket",
         "list_tickets",
     ]
+
+
+def parse_rows(result: str, **json_kwargs: Any) -> list[dict[str, Any]]:
+    """Parses the result of a Toolbox SQL tool into a list of rows.
+
+    Over MCP (toolbox-core >= 1.0), Toolbox returns a single row as an object
+    rather than a one-element list, and no rows as "null".
+    """
+    rows = json.loads(result, **json_kwargs)
+    if rows is None:
+        return []
+    return rows if isinstance(rows, list) else [rows]

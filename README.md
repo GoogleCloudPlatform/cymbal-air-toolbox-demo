@@ -165,11 +165,8 @@ locally](https://mcp-toolbox.dev/documentation/introduction/#run-toolbox).**
 
 The basic command will be:
 ```bash
-./toolbox --tools-file "tools.yaml" --enable-api
+./toolbox --tools-file "tools.yaml"
 ```
-
-The `--enable-api` flag turns on the Toolbox `/api` endpoint, which the app's
-Toolbox client uses to load and invoke tools.
 
 #### **Option B:** Deploy Toolbox to Cloud Run
 
@@ -178,10 +175,9 @@ service on Google Cloud Run. This provides a stable, shareable endpoint for your
 application.
 
 **For instructions, follow the [guide to deploying the Toolbox on Cloud
-Run](https://mcp-toolbox.dev/documentation/deploy-to/cloud-run/)**. Add
-`--enable-api` to the Toolbox arguments when you deploy, and grant the service
-account that runs Toolbox the Vertex AI User role (`roles/aiplatform.user`),
-which it needs to embed search queries.
+Run](https://mcp-toolbox.dev/documentation/deploy-to/cloud-run/)**, and grant
+the service account that runs Toolbox the Vertex AI User role
+(`roles/aiplatform.user`), which it needs to embed search queries.
 
 ### Running the Agentic Application
 
