@@ -63,6 +63,10 @@ document.addEventListener('click', function(event) {
 });
 
 async function submitMessage() {
+    // Enter is handled document-wide, so ignore it while the input is disabled.
+    if ($('.chat-bar input').prop('disabled')) {
+        return;
+    }
     let msg = $('.chat-bar input').val();
     // Add message to UI
     logMessage("human", msg)
@@ -76,17 +80,72 @@ async function submitMessage() {
         // Prompt LLM
         let answer = await askQuestion(msg);
         $('#loader-container').hide();
-        // Add response to UI
-        if (answer.type === "message") {
-            logMessage("ai", answer.content, answer.trace)
-        } else if (answer.type === "confirmation") {
-            const messageId = generateRandomID(10);
-            buildConfirmation(answer.content, messageId)
-        }
+        renderAnswer(answer);
     } catch (err) {
         window.alert(`Error when submitting question: ${err}`);
     }
 }
+
+// Add an agent response to the UI
+function renderAnswer(answer) {
+    if (answer.type === "message") {
+        logMessage("ai", answer.content, answer.trace)
+    } else if (answer.type === "login_required") {
+        logMessage("ai", answer.content, answer.trace)
+        promptSignIn();
+    } else if (answer.type === "confirmation") {
+        const messageId = generateRandomID(10);
+        buildConfirmation(answer.content, messageId)
+    }
+}
+
+// Ask the user to sign in so a paused request can continue. The page reloads
+// after signing in and the request is resumed (see resumeAfterSignIn).
+function promptSignIn() {
+    if (typeof google === "undefined" || !google.accounts || !google.accounts.id) {
+        return;
+    }
+    // Render a sign-in button in the chat, right below the agent's message.
+    // Only the latest request is waiting, so remove older buttons. (Browsers
+    // only open the sign-in popup on a user gesture, hence a button.)
+    $('.inline-signin').remove();
+    const button = $('<div class="inline-signin"></div>');
+    $('.inner-content .chat-bubble.ai').last().find('.innermsg').append(button);
+    google.accounts.id.renderButton(button[0], {
+        type: "standard",
+        shape: "rectangular",
+        theme: "outline",
+        text: "signin_with",
+        size: "medium",
+    });
+    $('.chat-content').scrollTop($('.chat-content').prop("scrollHeight"));
+}
+
+// After signing in, continue the request that was waiting for it.
+async function resumeAfterSignIn() {
+    if ($('#resume-pending').data('resume-pending') !== true) {
+        return;
+    }
+    // Block new messages until the resumed request is answered.
+    $('.chat-bar input').prop('disabled', true);
+    $('#loader-container').show();
+    $('.chat-content').scrollTop($('.chat-content').prop("scrollHeight"));
+    try {
+        const response = await fetch('resume', { method: 'POST' });
+        if (!response.ok) {
+            throw new Error(await response.text());
+        }
+        renderAnswer(JSON.parse(await response.text()));
+    } catch (err) {
+        console.error(err);
+        logMessage("ai", "Sorry, we couldn't continue your request 😢 Please try again.");
+    } finally {
+        $('#loader-container').hide();
+        $('.chat-bar input').prop('disabled', false);
+    }
+}
+
+resumeAfterSignIn();
 
 // Send request to backend
 async function askQuestion(prompt) {
