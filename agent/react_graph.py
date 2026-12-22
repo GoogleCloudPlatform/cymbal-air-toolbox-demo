@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import uuid
 from typing import Annotated, Literal, Sequence, TypedDict
 
@@ -35,6 +36,25 @@ from .tools import (
     get_confirmation_needing_tools,
     parse_rows,
 )
+
+logger = logging.getLogger(__name__)
+
+# Name of the node that calls the model. A run whose last message is an
+# AIMessage without tool calls ends after this node.
+AGENT_NODE = "agent"
+
+# Recorded in the graph state and the chat history when a request fails. The
+# request then returns an HTTP error, and static/index.js shows the same texts.
+CHAT_ERROR_MESSAGE = "Sorry, we couldn't answer your question 😢"
+BOOKING_ERROR_MESSAGE = "Sorry, flight booking failed. 😢"
+GENERIC_ERROR_MESSAGE = "Sorry, something went wrong. 😢"
+
+# The user's message when confirming or declining a pending booking.
+BOOKING_CONFIRM_MESSAGE = "Looks good to me. Book it!"
+BOOKING_DECLINE_MESSAGE = "I changed my mind. Decline ticket booking."
+
+# Set in the `additional_kwargs` of an AIMessage that reports a failure.
+ERROR_KWARG = "error"
 
 
 class UserState(TypedDict):
@@ -154,7 +174,7 @@ async def create_graph(
             # Create a ToolMessage with the result and original tool_call_id
             tool_messages.append(
                 ToolMessage(
-                    name=tool_to_run.name,
+                    name=tool_name,
                     content=output,
                     tool_call_id=tool_call["id"],
                 )
@@ -266,20 +286,28 @@ async def create_graph(
         if hasattr(last_message, "tool_calls") and len(last_message.tool_calls) > 0:
             tool_call = last_message.tool_calls[0]
             tool_args = tool_call.get("args")
-            __insert_ticket = __get_tool_to_run(insert_ticket, config)
-            output = await __insert_ticket.ainvoke(tool_args)
-            human_message = HumanMessage(content="Looks good to me. Book it!")
-            ai_message = AIMessage(
-                content=(
-                    "Your flight has been successfully booked."
-                    if output == "null"
-                    else output
-                )
+            human_message = HumanMessage(content=BOOKING_CONFIRM_MESSAGE)
+            # Handle errors here, so the run still ends normally instead of
+            # staying interrupted mid-booking.
+            error_message = AIMessage(
+                content=BOOKING_ERROR_MESSAGE, additional_kwargs={ERROR_KWARG: True}
             )
+            try:
+                __insert_ticket = __get_tool_to_run(insert_ticket, config)
+                output = await __insert_ticket.ainvoke(tool_args)
+            except Exception:
+                logger.exception("Error inserting ticket")
+                return {"messages": [human_message, error_message]}
+            # Toolbox returns tool errors (e.g. from the database) as the
+            # result instead of raising. The INSERT returns no rows, so "null"
+            # is the only successful result.
+            if output != "null":
+                logger.error("Error inserting ticket: %s", output)
+                return {"messages": [human_message, error_message]}
+            ai_message = AIMessage(content="Your flight has been successfully booked.")
             return {"messages": [human_message, ai_message]}
 
     # Define constant node strings
-    AGENT_NODE = "agent"
     TOOL_NODE = "tools"
     BOOKING_VALIDATION_NODE = "booking_validation"
     INSERT_TICKET_NODE = "insert_ticket"
