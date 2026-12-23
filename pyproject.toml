@@ -6,5 +6,5 @@ python_version = 3.11
 warn_unused_configs = true
 
 [[tool.mypy.overrides]]
-module = ["vertexai.evaluation"]
+module = ["vertexai.evaluation", "vertexai.preview.evaluation"]
 ignore_missing_imports = true
