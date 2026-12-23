@@ -96,6 +96,39 @@ you do not need a live database or a running Toolbox instance to run them.
 pytest
 ```
 
+### Run evaluations
+
+`run_evaluation.py` runs the LangGraph agent against the golden dataset in
+`evaluation/eval_golden.py` and scores it with the Vertex AI Gen AI evaluation
+service in three phases:
+
+- **Retrieval**: did the agent pick the right tool with the right arguments
+  (`tool_call_valid`, `tool_name_match`, `tool_parameter_key_match`,
+  `tool_parameter_kv_match`).
+- **Trajectory**: did it call the expected sequence of tools
+  (`trajectory_exact_match`, `trajectory_in_order_match`,
+  `trajectory_precision`, `trajectory_recall`).
+- **Response**: quality of the final answer, grounded in the tool outputs or
+  the system prompt (`text_quality`, `summarization_quality`,
+  `question_answering_quality`).
+
+It needs a running Toolbox with the Cymbal Air database (see
+[Setup Toolbox](#setup-toolbox)) and Application Default Credentials for a
+project with the Vertex AI API enabled. Tools that require sign-in
+(`insert_ticket`, `list_tickets`) need a Google ID token, set either directly
+or through an OAuth client ID:
+
+```bash
+export TOOLBOX_URL=http://127.0.0.1:5000
+export USER_ID_TOKEN=<google id token>   # or: export CLIENT_ID=<oauth client id>
+export EXPORT_CSV=true                   # optional: write per-query metric tables
+python run_evaluation.py
+```
+
+> [!NOTE]
+> The booking goldens confirm the ticket, so they insert tickets for the
+> signed-in user. Run evaluations against a test database.
+
 ### CI Platform Setup
 
 Cloud Build is used to run tests against Google Cloud resources in test project:
